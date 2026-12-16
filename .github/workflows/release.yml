@@ -49,12 +49,32 @@ jobs:
         working-directory: tools/SwimServer
         run: Compress-Archive -Path publish/win-x64/* -DestinationPath SwimReader-${{ github.ref_name }}-win-x64.zip -Force
 
-      - name: Create GitHub Release
+     
+      - name: Create or update GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
         shell: pwsh
-        run: >
-          gh release create ${{ github.ref_name }}
-          "tools/SwimServer/SwimReader-${{ github.ref_name }}-win-x64.zip"
-          --title "SwimReader ${{ github.ref_name }}"
-          --notes "Windows local edition — self-contained single-file build (no install, no .NET required).`n`nDownload the zip, unzip it, and run **SwimServer.exe**. On first launch it opens a browser to a setup page where you enter your own FAA SWIM SCDS credentials (see README.txt for how to get them at portal.swim.faa.gov). Everything runs on your machine; nothing is uploaded.`n`nFor personal, non-operational use only."
+        run: |
+          $tag = "${{ github.ref_name }}"
+          $zip = "tools/SwimServer/SwimReader-$tag-win-x64.zip"
+
+          if (-not (Test-Path $zip)) {
+            throw "Release ZIP not found: $zip"
+          }
+
+          gh release view $tag 2>$null
+
+          if ($LASTEXITCODE -eq 0) {
+            Write-Host "Release already exists. Uploading Windows ZIP..."
+            gh release upload $tag $zip --clobber
+          } else {
+            Write-Host "Creating new GitHub Release..."
+            gh release create $tag $zip `
+              --verify-tag `
+              --title "SwimReader $tag" `
+              --notes "Windows local edition — self-contained single-file build (no install, no .NET required)."
+          }
+
+          if ($LASTEXITCODE -ne 0) {
+            throw "GitHub Release publishing failed."
+          }
