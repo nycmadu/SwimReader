@@ -7,25 +7,32 @@
  *      ↑ TAIS, in addition to ← HOME). Top-level directory pages keep just HOME.
  * Pairs with frame.css. */
 (function () {
+    // A page that simulates a real system (<html data-sim>: the TGUI, FSM, Surface Manager...)
+    // gets none of the site's frame: no HOME, no zoom buttons, no breadcrumbs. frame.css hides
+    // the rest (header, tab strip, notes) so nothing flashes before this runs.
+    const SIM = document.documentElement.hasAttribute('data-sim');
+    // Inside the TMU workstation (/tfm/ws) the page is a window's contents: no site navigation.
+    (function () { var s = document.createElement('script'); s.src = '/shared/ws-embed.js'; document.head.appendChild(s); })();
     // Install support (manifest + service worker) rides along on every framed page.
     (function () { var s = document.createElement('script'); s.src = '/shared/pwa.js'; s.defer = true; document.head.appendChild(s); })();
 
     // ── Universal font-size / UI scale ──────────────────────────────────────
     const SCALE_KEY = 'uiScale';
     const MIN = 0.8, MAX = 1.6, STEP = 0.1;
-    let scale = parseFloat(localStorage.getItem(SCALE_KEY)) || 1;
+    let scale = SIM ? 1 : (parseFloat(localStorage.getItem(SCALE_KEY)) || 1);
     let fsLbl = null;
     function applyScale() {
         scale = Math.min(MAX, Math.max(MIN, Math.round(scale * 10) / 10));
         // zoom scales the whole UI (fonts + layout) uniformly — works even though
         // these pages size text in px. Empty string clears it at 100%.
         document.documentElement.style.zoom = scale === 1 ? '' : String(scale);
-        try { localStorage.setItem(SCALE_KEY, String(scale)); } catch (e) {}
+        if (!SIM) try { localStorage.setItem(SCALE_KEY, String(scale)); } catch (e) {}
         if (fsLbl) fsLbl.textContent = Math.round(scale * 100) + '%';
     }
     applyScale();   // apply the saved scale as early as possible
 
     // Build the A− / % / A+ control and drop it at the right end of the header.
+    if (SIM) return;
     const bar = document.querySelector('header, .topbar');
     if (bar) {
         const fs = document.createElement('div');
@@ -72,8 +79,9 @@
 
 
 // ── Operator view toggle (private, unlabeled) ───────────────────────────────
-// When signed in, the build/updated footer turns green and a small "exit" chip
-// shows. To sign in: 5 clicks/taps within 4s in the very BOTTOM-RIGHT CORNER of
+// When signed in, the build/updated footer turns green, and on a phone or narrow screen (the old
+// style) a small "exit" chip shows. On a desktop browser the GNOME home desktop's System > Log Out
+// signs out, so pages carry no chip there (user, 12-21). To sign in: 5 clicks/taps within 4s in the very BOTTOM-RIGHT CORNER of
 // the window (coordinate-based, so it works on every page and over any content),
 // or 5 on the page footer → the browser's native sign-in. Nothing is labeled.
 (function () {
@@ -81,6 +89,11 @@
         return document.cookie.split('; ').some(function (r) { return r.indexOf(n + '=') === 0; });
     }
     var signedIn = hasCookie('sv');
+    var sim = document.documentElement.hasAttribute('data-sim');
+    // Same test as shared/gtk.js and desktop/phone.js: only the old (mobile) style keeps the chip.
+    var mobile = window.SwimGtk ? window.SwimGtk.mobile
+        : (/Mobi|Android|iPhone|iPad|iPod/i.test(navigator.userAgent || '') ||
+           !!(window.matchMedia && window.matchMedia('(max-width: 760px), (max-height: 480px)').matches));
 
     var css = document.createElement('style');
     css.textContent =
@@ -94,7 +107,7 @@
     if (signedIn) {
         document.documentElement.classList.add('op-signed');
         var mkBadge = function () {
-            if (!document.body || document.getElementById('op-badge')) return;
+            if (sim || !mobile || !document.body || document.getElementById('op-badge')) return;
             var badge = document.createElement('div');
             badge.id = 'op-badge';
             badge.textContent = '\u25CF exit';

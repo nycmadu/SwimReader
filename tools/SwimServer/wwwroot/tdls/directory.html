@@ -8,6 +8,12 @@
 <link rel="stylesheet" href="/shared/common.css?v=3">
 <link rel="stylesheet" href="/tdls/directory.css?v=4">
 <link rel="stylesheet" href="/shared/frame.css?v=4">
+<script src="/shared/live.js"></script>
+<!-- GNOME desktop look on desktop browsers (shared/gtk.js decides; mobile keeps the dark theme),
+     loaded last so it wins over the dark theme above -->
+<script src="/shared/gtk.js"></script>
+<link rel="stylesheet" href="/shared/gtk-theme.css">
+<link rel="stylesheet" href="/shared/gtk.css">
 </head>
 <body>
 <a class="nav-home" href="/">&larr; HOME</a>
@@ -29,9 +35,10 @@
 <div id="grid"><div class="empty">Loading airports...</div></div>
 
 <script src="/shared/airport-names.js?v=1"></script>
-<script src="/tdls/directory.js?v=9"></script>
+<script src="/shared/stdds-links.js?v=1"></script>
+<script src="/tdls/directory.js?v=10"></script>
 <script src="/idle-timer.js?v=3"></script>
 <script src="/shared/frame.js?v=4"></script>
-<script src="/shared/disclaimer.js?v=2"></script>
+<script src="/shared/disclaimer.js?v=4"></script>
 </body>
 </html>

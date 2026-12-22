@@ -1,15 +1,21 @@
 <!DOCTYPE html>
-<html lang="en">
+<html lang="en" data-gtk-page>
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>TBFM Arrival Metering</title>
 <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='75' font-size='75'>⏱</text></svg>">
-<link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css">
+<link rel="stylesheet" href="/shared/vendor/leaflet/leaflet.css">
 <link rel="stylesheet" href="/shared/common.css?v=2">
 <link rel="stylesheet" href="/tbfm/tbfm.css?v=3">
 <link rel="stylesheet" href="/shared/frame.css?v=4">
 <link rel="stylesheet" href="/shared/aptnav.css">
+<script src="/shared/live.js"></script>
+<!-- GTK look on the home desktop; phones keep the dark look (shared/gtk.js) -->
+<script src="/shared/gtk.js"></script>
+<link rel="stylesheet" href="/shared/gtk-theme.css">
+<link rel="stylesheet" href="/shared/gtk.css">
+<link rel="stylesheet" href="/tbfm/tbfm.gtk.css">
 </head>
 <body class="has-up">
 <header>
@@ -55,6 +61,9 @@
 <div class="maplegend" id="legend"></div>
 </div>
 
+<h2 class="sec">HOLDING AND LANDINGS &mdash; SEEN ON RADAR</h2>
+<div class="arrw" id="arrw"><div class="dim">Loading…</div></div>
+
 <h2 class="sec">ARRIVALS</h2>
 <div class="filterbar">
     <label for="q">FILTER</label>
@@ -74,12 +83,12 @@
 <div class="note" id="note"></div>
 
 <script src="/shared/airport-names.js?v=2"></script>
-<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
-<script src="/tbfm/map.js?v=3"></script>
+<script src="/shared/vendor/leaflet/leaflet.js"></script>
+<script src="/tbfm/map.js?v=4"></script>
 <script src="/shared/aptnav.js"></script>
 <script src="/tbfm/airport.js?v=5"></script>
 <script src="/idle-timer.js?v=3"></script>
 <script src="/shared/frame.js?v=4"></script>
-<script src="/shared/disclaimer.js?v=2"></script>
+<script src="/shared/disclaimer.js?v=4"></script>
 </body>
 </html>

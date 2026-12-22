@@ -78,6 +78,7 @@ const prefSet = {
   // full data block — by user choice; `QALL` toggles it off (and back) for the session. A profile
   // that actually lists positions overrides it (profile.js); an empty list doesn't.
   QuickLookedTCPs: ["ALL"],
+  ForceOverflightFdb: false,   // MULTI FUNC E, forced FDBs for overflights (TI 6191.409 §4.14.9)
   RangeRingsDisplayed: true,                          // (WPF defaults via ShowRangeRings field)
   RangeRingLocation: { Latitude: 0, Longitude: 0 },
   RangeRingSpacing: 5,                                // PrefSet.cs line 30
@@ -92,6 +93,16 @@ const prefSet = {
   PTLLength: 1,
   PTLOwn: false,
   PTLAll: false,
+  // Ground speed in partial data blocks. CRC: PDBs show line 2 of an FDB "with the
+  // exception of ground speed, if the Facility Engineer has configured the STARS
+  // system to suppress" it. A facility setting there; a user toggle here (DCB AUX
+  // "PDB SPD"). On = speed shown, CRC's default.
+  PdbGroundSpeed: true,
+  // Untagged targets with no beacon code: no flight plan and no transponder code,
+  // i.e. the `*` / diamond returns showing only "000". Most are momentary clutter
+  // that appears for a scan or two and vanishes, so they are hidden by default
+  // (DCB AUX "NO BCN"). On = shown, as the feed sends them.
+  ShowNoBeaconTargets: false,
   HistoryNum: 10,                 // PrefSet.cs:38 — WPF default 10
   HistoryRate: 4.5,
   LeaderLength: 1,
@@ -102,6 +113,7 @@ const prefSet = {
   AltitudeFilterUnAssociatedMax: 99900,
   AltitudeFilterUnAssociatedMin: -9900,
   LdbBeaconCodesInhibited: false,
+  AdsbIndicatorsInhibited: false,   // MULTI FUNC A D S * [E|I] (TI 6191.409 Rev 30 §4.14.10)
   // PrefSet.cs:47 → BrightnessSettings: 15 separate fields per cs:72-152.
   // Each defaults to 100 (the WPF property getters return 100 when unset).
   // Compass defaults to 100 in WPF; the user's RDU profile turns it to 0 —
@@ -131,6 +143,8 @@ const prefSet = {
     Position:  15,
   },
 };
+// Cold-start display characteristics, kept for MULTI FUNC K (TI 6191.409 §4.1.10).
+const PREFSET_DEFAULTS = JSON.parse(JSON.stringify(prefSet));
 
 // ── Colors — direct from RadarWindow.cs lines 60-110 ────────────────────────
 // MUTABLE so profile.js can overwrite each field from <BackColor>/<ReturnColor>
@@ -1087,14 +1101,45 @@ function handleCA(u) {
   _lastServerCA = Date.now();
   // [guidA, guidB, "CA"|"MCI"] — MCI when one of the pair is an unowned (unassociated) target.
   // Feeds the LA/CA/MCI list in ssa.js (DGScope RenderLACAMCIList).
-  window.caPairs = Array.isArray(u.Pairs) ? u.Pairs : [];
+  // Zones / ZoneList: CA suppression zones (TI 6191.409 §8.4), applied in cainhib.js.
+  window.StarsCaInhibit?.setZones(u.Zones || {}, u.ZoneList);
+  if (Array.isArray(u.Pairs)) { applyCaPairs(u.Pairs); return; }
+  // An older server sends only the guid set: no pairs, so no pair-wise inhibit is possible.
+  window.caPairsRaw = window.caPairs = [];
   const set = new Set((u.Guids || []).map(String));
-  for (const [guid, t] of tracks) {
-    const on = set.has(String(guid));
-    if (t._stca && !on) t._caAcked = false;   // conflict cleared → reset the ack
-    t._stca = on;
-  }
+  for (const [guid, t] of tracks) setStca(t, set.has(String(guid)));
 }
+function setStca(t, on) {
+  if (t._stca && !on) t._caAcked = false;   // conflict cleared → reset the ack
+  t._stca = on;
+}
+
+// The CA inhibit commands (cainhib.js, TI 6191.409 §7.9-7.17) decide which of the engine's pairs
+// are shown. window.caPairsRaw keeps them all, because <CA> P and <CA> <slew> act on a current
+// conflict whether or not it is displayed; window.caPairs is what the data blocks and the
+// LA/CA/MCI list show.
+function caCtx() {
+  const fpOf = g => trackToFp.get(g) ?? trackToFp.get(String(g));
+  const me = (ownTcp() || "").trim().toUpperCase();
+  return {
+    owned: g => { const fp = fpOf(g); return !!me && !!fp && (fp.Owner || "").trim().toUpperCase() === me; },
+    squawk: g => { const t = tracks.get(g) ?? tracks.get(String(g)); return t?.Squawk ? String(t.Squawk).padStart(4, "0") : null; },
+    alive: g => tracks.has(g) || tracks.has(String(g)),
+    handoff: g => !!fpOf(g)?.PendingHandoff,
+  };
+}
+function applyCaPairs(raw) {
+  if (raw) window.caPairsRaw = raw;
+  const CI = window.StarsCaInhibit;
+  const ctx = caCtx();
+  if (CI) CI.sweep(ctx);
+  const kept = CI ? CI.filter(window.caPairsRaw || [], ctx) : (window.caPairsRaw || []);
+  window.caPairs = kept;
+  const on = new Set();
+  for (const [a, b] of kept) { on.add(String(a)); on.add(String(b)); }
+  for (const [guid, t] of tracks) setStca(t, on.has(String(guid)));
+}
+window.starsApplyCaPairs = () => applyCaPairs();
 
 // Track: per scope/DGScope.Receivers.ScopeServer/Track.cs — partial-update
 // semantics. Any field present overwrites; absent fields preserved.
@@ -1151,12 +1196,18 @@ function handleTrackUpdate(u) {
     t.GroundTrack = u.GroundTrack;
     t._lastTrackUpdateTime = t.lastUpdate;
   }
+  // Timed fixes let the sweep fill the history dots it missed while the tab was hidden.
+  if (u.Location && window.StarsHistory) {
+    window.StarsHistory.recordFix(t._fixes || (t._fixes = []), { t: t.lastUpdate,
+      lat: u.Location.Latitude, lon: u.Location.Longitude, gs: t.GroundSpeed ?? null, trk: t.GroundTrack ?? null });
+  }
   if (u.VerticalRate != null) t.VerticalRate = u.VerticalRate;
   if (u.Squawk != null)       t.Squawk = u.Squawk;
   if (u.Callsign != null)     t.Callsign = u.Callsign;
   if (u.ModeSCode != null)    t.ModeSCode = u.ModeSCode;
   if (u.IsOnGround != null)   t.IsOnGround = u.IsOnGround;
   if (u.Ident != null)        t.Ident = u.Ident;
+  if (u.Adsb != null)         noteAdsb(t, u.Adsb);
   // Snapshot-seeded history (server-side cache) — only present on connect.
   // Newest-first {Latitude,Longitude} list; seed so the trail shows instantly
   // instead of taking HistoryRate×N seconds to build. radarSweep continues it.
@@ -1212,78 +1263,48 @@ function handleDeletion(u) {
   flightPlans.delete(u.Guid);
 }
 
-// ── Track rendering (Phase 3a + 3b) ─────────────────────────────────────────
-// Position symbol decoder per CRC docs § Track types + RadarWindow.cs.
-//   ◇ associated (track has a flight plan)
-//   \ correlated beacon (squawk + no FP)
-//   / uncorrelated beacon (squawk + no FP, out of area; Phase 8 sectorizes)
-//   + uncorrelated primary (no squawk)
-//   # coast track (no position update for > 2 scan cycles)
-// STARS uses the diamond at all altitudes (ERAM-specific bullet form NOT
-// applied here — confirmed in CRC docs).
-function symbolFor(track) {
-  const hasSquawk = !!track.Squawk && track.Squawk !== "" && track.Squawk !== "0000";
-  const hasFp = trackToFp.has(track.Guid);
-  if (isCoasting(track)) return "#";
-  if (hasFp) return "◇";
-  if (hasSquawk) return "\\";
-  return "+";
+// A coasted-out track stays on the scope while it carries an unacknowledged special purpose code.
+const HOLD_SPC_SQUAWKS = new Set(["7500", "7600", "7700", "7400", "7777"]);
+function heldBySpecialCondition(t) {
+  if (t._spcAcked) return false;
+  return HOLD_SPC_SQUAWKS.has(String(t.Squawk || "")) || (Array.isArray(t._spc) && t._spc.length > 0);
 }
+/* exported isCoasting -- stars/ssa.js reads it as window.isCoasting */
 function isCoasting(t) {
   // Based on the last *position fix*, not the last message — the feed can keep
   // sending messages (or a frozen position) without the target actually moving.
   return (scopeNow() - (t.lastMoveT ?? t.lastPosUpdate ?? t.lastUpdate)) > 24000; // 2 × 12s scan
 }
 
-// ── Velocity extrapolation (Aircraft.ExtrapolatePosition from scope-master C#)
-// Accumulating extrapolation that mutates state, matching the original C# behavior.
-function extrapolatedPosition(t) {
-  if (!t.Location) return null;
-  if (t.GroundSpeed == null || t.GroundTrack == null) return t.Location;
 
-  // Initialize on first call after position update
-  if (!t._extrapolatedpos) {
-    t._extrapolatedpos = { Latitude: t.Location.Latitude, Longitude: t.Location.Longitude };
-    // Use position update time, not current time (like C# SetLocation does)
-    t._lastLocationExtrapolateTime = t.lastPosUpdate ?? scopeNow();
+// How far below "middle" a capital must be drawn for its ink to sit centered, per font.
+const _inkDrop = new Map();
+function letterInkDrop(font) {
+  let d = _inkDrop.get(font);
+  if (d == null) {
+    const m = ctx.measureText("G");
+    d = (m.actualBoundingBoxAscent - m.actualBoundingBoxDescent) / 2 || 0;
+    if (!document.fonts || document.fonts.check(font)) _inkDrop.set(font, d);   // not the fallback's metrics
   }
-
-  const now = scopeNow();
-  const ageHours = (now - t._lastLocationExtrapolateTime) / 3600000;
-  const miles = (t.GroundSpeed * ageHours);
-
-  // Get track (with rate of turn if available)
-  const rateOfTurn = t._rateOfTurn ?? 0;
-  let track = t.GroundTrack;
-  if (Math.abs(rateOfTurn) <= 5) {
-    track = (t.GroundTrack + ((rateOfTurn / 2) * (now - t._lastLocationExtrapolateTime) / 1000)) % 360;
-  }
-
-  // Project from accumulated position along track
-  const θ = track * Math.PI / 180;
-  const dLat = (miles * Math.cos(θ)) / 60;
-  const latFactor = Math.cos(t._extrapolatedpos.Latitude * Math.PI / 180);
-  const dLon = (miles * Math.sin(θ)) / (60 * latFactor);
-
-  // Accumulate: update stored position
-  t._extrapolatedpos = {
-    Latitude: t._extrapolatedpos.Latitude + dLat,
-    Longitude: t._extrapolatedpos.Longitude + dLon,
-  };
-  t._lastLocationExtrapolateTime = now;
-
-  return t._extrapolatedpos;
+  return d;
 }
+
+// Fused target symbol opacity (TI 6191.409 p. 2-53, "adapted opacity"). Ours; see drawPosition.
+const FUSED_SYMBOL_OPACITY = 1;
 
 // ── HistoryColors — RadarWindow.cs:235 default array ───────────────────────
 // PrefSet HistoryColors palette indexed by slot age. RadarWindow.cs:5547-5566
 // (when HistoryFade=false, default cs:296): newest goes to slot 0, every other
 // slot shifts down one, color cycles through the palette by index (cs:5564);
 // any slot index >= palette length uses the last color (cs:5562). Values
-// transcribed verbatim from cs:235.
+// transcribed verbatim from cs:235, except slot 0: DGScope had 30,120,254, the fused-track
+// symbol color; TI 6191.409 Table B-1 "History 1" is 30,80,200.
 const HISTORY_COLORS = [
-  [30, 120, 254], [70, 70, 170], [50, 50, 130], [40, 40, 110], [30, 30, 90],
+  [30, 80, 200], [70, 70, 170], [50, 50, 130], [40, 40, 110], [30, 30, 90],
 ];
+// radarSweep and the history catch-up color each slot from COLORS.HistoryColors, which was never
+// set, so every dot fell back to COLORS.Return (the fused-track blue) and this palette went unused.
+COLORS.HistoryColors = HISTORY_COLORS;
 
 function tickHistory(t, posNow) {
   // History recording — RadarWindow.cs:5540-5566: every HistoryRate seconds,
@@ -1320,10 +1341,10 @@ function drawHistory(t) {
     const p = geoToScreen(historyReturn.GeoLocation);
     if (p.x < -4 || p.x > view.W + 4 || p.y < -4 || p.y > view.H + 4) continue;
 
-    // Brightness decreases with array position: compress range for better visibility
-    // Position 0 = 80%, position 9 = 35% (less extreme fade)
-    const fadeFactor = 0.35 + (0.45 * (1 - i / (prefSet.HistoryNum - 1)));
-    const brightness = Math.round(prefSet.Brightness.History * fadeFactor);
+    // Each slot is drawn in its own Table B-1 color (History 1-5, 5 also for 6-10) at the HST
+    // brightness, nothing else. An extra per-slot fade (80% newest to 35% oldest) used to sit on
+    // top, darkening a palette that already steps down, so trails went nearly black.
+    const brightness = prefSet.Brightness.History;
 
     // Use ForeColor from TargetReturn object
     const c = historyReturn.ForeColor || COLORS.Return;
@@ -1420,39 +1441,34 @@ const ClockPhase = {
 };
 ClockPhase.start();
 
-// buildLineZero — CRC STARS § STCA + § Special Purpose Codes. Returns the
-// space-separated flag strip rendered above the callsign:
-//   - Beacon SPCs from t.Squawk (HJ/RF/EM/MI/LL, Table 13)
-//   - Manual SPCs from t._spc (OD/ME/MF/LN, Table 14)
-//   - CA flag (t._stca), LA flag (t._msaw)
-// {text} is the full strip including unacked items. {solidText} is the strip
-// with only acknowledged items (rendered during the blink-OFF half so unacked
-// blink while acked stay solid). {allAcked} short-circuits the blink when
-// every active flag has been acknowledged.
+// buildLineZero — field 0 of the data block (TI 6191.409 Rev 30 Fig. 2-20/2-23, "Special Conditions
+// and Safety Alerts (in Red) and Cautions (in Yellow)"), drawn on its own line above the ACID:
+//   - LA (MSAW) and CA, red
+//   - primary SPCs from the squawk, red: HJ 7500, RF 7600, EM 7700, LL 7400
+//   - secondary SPCs, yellow: MI 7777 and any other adapted secondary code, which here means the
+//     controller-assigned ones on t._spc (OD/ME/MF/LN)
+// "If multiple indicators apply, they are separated by a virgule ( / )." Each flashes until it is
+// acknowledged and is steady afterwards (TI 6191.409 §2.12, "Data block colors"). CRC documents
+// neither the separator nor the colors, so the manual is what fills them in.
+// Returns [{ text, color: "red"|"yellow", acked }], in display order.
 const BEACON_SPC = { "7500": "HJ", "7600": "RF", "7700": "EM", "7777": "MI", "7400": "LL" };
+const PRIMARY_SPC = new Set(["HJ", "RF", "EM", "LL"]);
+function spcColor(code) { return PRIMARY_SPC.has(code) ? "red" : "yellow"; }
 function buildLineZero(t) {
-  const all = [];
-  const solid = [];
-  // CA — Conflict Alert (line 0 per CRC § STCA). Acknowledge via track click
-  // → t._caAcked. Blinks until acked.
-  if (t._stca) { all.push("CA"); if (t._caAcked) solid.push("CA"); }
-  // LA — Low Altitude / MSAW (line 0 per CRC § MSAW). Detector not yet
-  // wired, but render path is ready.
-  if (t._msaw && !t._msawInhibited && window.starsState?.MSAWActive !== false) {
-    all.push("LA"); if (t._laAcked) solid.push("LA");
-  }
-  // Beacon SPC from current squawk (Table 13). Slewing the track ACKs it.
+  const items = [];
+  // LA — Low Altitude (MSAW); listed first in the manual's field 0 table.
+  if (t._msaw && !t._msawInhibited && window.starsState?.MSAWActive !== false)
+    items.push({ text: "LA", color: "red", acked: !!t._laAcked });
+  // CA — Conflict Alert / MCI. Acknowledged by slewing the track (t._caAcked).
+  if (t._stca) items.push({ text: "CA", color: "red", acked: !!t._caAcked });
+  // SPCs from the current squawk. Slewing the track acknowledges them.
   const beacon = BEACON_SPC[t.Squawk];
-  if (beacon) { all.push(beacon); if (t._spcAcked) solid.push(beacon); }
-  // Manual SPCs (Table 14) — controller-assigned, stored on t._spc as an
-  // array of 2-char IDs. Acked via the same slew-to-ack t._spcAcked flag.
+  if (beacon) items.push({ text: beacon, color: spcColor(beacon), acked: !!t._spcAcked });
+  // Controller-assigned SPCs, same slew-to-ack flag.
   if (Array.isArray(t._spc)) {
-    for (const s of t._spc) { all.push(s); if (t._spcAcked) solid.push(s); }
+    for (const s of t._spc) if (s !== beacon) items.push({ text: s, color: spcColor(s), acked: !!t._spcAcked });
   }
-  const text = all.join(" ");
-  const solidText = solid.join(" ");
-  const allAcked = text.length > 0 && solidText === text;
-  return { text, solidText, allAcked };
+  return items;
 }
 
 // buildDataBlock — 1:1 port of Aircraft.RedrawDataBlock (Aircraft.cs:318-630).
@@ -1460,15 +1476,102 @@ function buildLineZero(t) {
 // alignment for W/NW/SW leader directions is handled by the caller via
 // ctx.textAlign (the only canvas-specific deviation — DGScope pads strings
 // with PadLeft(9) instead).
+// ── ADS-B indicators — TI 6191.409 Rev 30 Fig. 2-20/2-22, §4.14.10, §5.7.7-5.7.8 ──────────────
+// "●" before the ACID (FDB) or altitude (PDB): aircraft not ADS-B equipped. "○": ADS-B data loss.
+// "ADB" in field 3: ADS-B data loss, cleared by a slew or after an adaptable time (default 10 s),
+// shown again on a new loss. "DA" in field 6: two tracks claiming one ADS-B target address.
+// The input is the TAIS <adsb> flag, read as "ADS-B contributes to this track". That meaning is
+// not verified against the TAIS spec, so nothing is drawn until this facility has sent at least
+// one track with the flag set (a feed that never sets it would otherwise mark every aircraft ●).
+// A track that has had ADS-B and lost it is a loss (○ / ADB); one that never had it is ● .
+const ADB_SHOW_MS = 10000;
+let _adsbFlagSeen = false;
+function noteAdsb(t, on) {
+  if (on) {
+    _adsbFlagSeen = true;
+    t._adsbEver = true;
+    t._adsbLost = false;
+    t._adbUntil = 0;
+  } else if (t.Adsb === true || (t._adsbEver && !t._adsbLost)) {
+    t._adsbLost = true;
+    t._adbUntil = scopeNow() + ADB_SHOW_MS;
+  }
+  t.Adsb = on;
+}
+function adsbIndicatorsOn() {
+  return _adsbFlagSeen && !prefSet.AdsbIndicatorsInhibited;
+}
+// "filled" | "hollow" | null
+function adsbGlyph(t) {
+  if (!adsbIndicatorsOn() || t.Adsb !== false) return null;
+  return t._adsbLost ? "hollow" : "filled";
+}
+function adbShown(t) {
+  return adsbIndicatorsOn() && !!t._adsbLost && scopeNow() < (t._adbUntil || 0);
+}
+window.starsAdsb = { glyph: adsbGlyph, adb: adbShown };
+// Duplicate ADS-B address: two live tracks with one Mode S code more than 3 NM apart. One
+// facility can briefly carry two track numbers for one aircraft at one spot, which is not this
+// condition, hence the distance. Removed per track by a slew of the owned track (§5.7.8).
+let _daFrame = -1, _daSet = new Set();
+function daShown(t) {
+  if (!t.ModeSCode) return false;
+  const frame = Math.floor(scopeNow() / 1000);
+  if (frame !== _daFrame) {
+    _daFrame = frame;
+    _daSet = new Set();
+    const byCode = new Map();
+    const now = scopeNow();
+    for (const o of tracks.values()) {
+      if (!o.ModeSCode || !o.Location) continue;
+      if (now - (o.lastPosUpdate ?? o.lastUpdate ?? 0) > 24000) continue;
+      const list = byCode.get(o.ModeSCode) || [];
+      list.push(o); byCode.set(o.ModeSCode, list);
+    }
+    for (const list of byCode.values()) {
+      if (list.length < 2) continue;
+      for (const a of list) for (const b of list) {
+        if (a === b) continue;
+        const dLat = (a.Location.Latitude - b.Location.Latitude) * 60;
+        const dLon = (a.Location.Longitude - b.Location.Longitude) * 60 * Math.cos(a.Location.Latitude * Math.PI / 180);
+        if (Math.hypot(dLat, dLon) > 3) { _daSet.add(a.Guid); break; }
+      }
+    }
+  }
+  const on = _daSet.has(t.Guid);
+  if (!on) t._daRemoved = false;      // a new duplicate condition shows again
+  return on && !t._daRemoved;
+}
+window.starsDaShown = daShown;
+
 function buildDataBlock(t, fp) {
   // ── Field formatters — Aircraft.cs:344-360 ──────────────────────────────
   // Altitude is rounded to flight-level hundreds; "RDR" when AltitudeType
   // is Unknown (enum value 2) or null.
   let dbAlt = t.Altitude?.Value;
-  const altstring = (dbAlt != null && t.Altitude.AltitudeType !== 2)
+  const modeCAlt = (dbAlt != null && t.Altitude.AltitudeType !== 2)
     ? (() => { if (dbAlt % 100 > 50) dbAlt = ((dbAlt / 100) | 0) * 100 + 100;
                return String((dbAlt / 100) | 0).padStart(3, "0"); })()
     : "RDR";
+  // FDB field 3 / PDB field 1 (TI 6191.409 Rev 30 Fig. 2-20, 2-22): "CST = Coasting track" takes the
+  // altitude's place. The LDB's altitude field lists no CST, so it keeps modeCAlt. Keyed on the
+  // last position report rather than isCoasting()'s last *movement*, so a target parked on the
+  // ground (frozen position, still reporting) doesn't read CST.
+  const coasting = (scopeNow() - (t.lastPosUpdate ?? t.lastUpdate ?? scopeNow())) > 24000;
+  // A pilot-reported altitude (implied "ddd" + slew, TI 6191.409 §5.6.3) shows in place of a
+  // missing Mode C, with "*" in the handoff column (Fig. 2-20/2-22 field 2: "An asterisk (*) is
+  // shown indicating Pilot reported altitude").
+  // MULTI FUNC M + slew (§5.6.14) toggles the Mode C altitude off: the FDB shows *** unless a
+  // pilot-reported altitude has been entered.
+  const modeCOff = !!t._modeCOff;
+  const pilotAlt = ((modeCAlt === "RDR" || modeCOff) && t._pilotAlt != null)
+    ? String((t._pilotAlt / 100) | 0).padStart(3, "0") : null;
+  const altstring = coasting ? "CST" : (adbShown(t) ? "ADB" : (pilotAlt ?? (modeCOff ? "***" : modeCAlt)));
+  // "If a track is in a low altitude or conflict situation, the Mode-C altitude is displayed
+  // instead of any controller-entered or flight plan data" (§2.12, Alternating fields): the
+  // altitude stops time-sharing with the scratchpads while LA or CA is up.
+  const altPinned = !!t._stca ||
+    (!!t._msaw && !t._msawInhibited && window.starsState?.MSAWActive !== false);
   const dbSpeed = t.GroundSpeed ?? 0;
 
   // ── vfrchar / catchar — Aircraft.cs:360-386 ─────────────────────────────
@@ -1486,41 +1589,47 @@ function buildDataBlock(t, fp) {
   // Last char of PendingHandoff (or " " when none).
   let handoffchar = " ";
   if (fp?.PendingHandoff) handoffchar = fp.PendingHandoff.slice(-1);
+  else if (pilotAlt != null && !coasting) handoffchar = "*";
 
-  // ── destination — Aircraft.cs:387-406 ───────────────────────────────────
-  let destination;
-  if (!fp?.Destination) destination = altstring;
-  else if (fp.Destination.trim() !== "" && fp.Destination !== "unassigned")
-    destination = fp.Destination.padEnd(3);
-  else destination = String((dbAlt / 100) | 0).padStart(3, "0");
+  // ── FDB line 2 time-share (TI 6191.409 Rev 30 §2.12 "Alternating fields", Fig. 2-20) ──
+  // Field 3 cycles Mode C altitude with scratchpad 1 and scratchpad 2; field 5 cycles ground speed
+  // (with flight rules and category) with aircraft type and requested altitude. "A field's
+  // displayed data may cycle among two or three items", so a field with nothing to alternate
+  // stays put: no scratchpad, the altitude is steady. DGScope filled the empty slot with the
+  // destination airport, which is in no field of Fig. 2-20 (field 3's exit fix/gate is an
+  // adapted fix, not the airport), so it is gone. While scratchpad 2 shows, "+" is in field 4
+  // ("+ = Second scratchpad displayed in field 3"); a pending handoff keeps field 4.
+  // LA/CA pin the altitude (altPinned).
+  const sp1 = (!altPinned && fp?.Scratchpad1) ? fp.Scratchpad1.padEnd(3) : null;
+  const sp2 = (!altPinned && fp?.Scratchpad2) ? fp.Scratchpad2.padEnd(3) : null;
+  const yscratch = sp1 ?? altstring;
+  const yscratch2 = sp2 ?? sp1 ?? altstring;
+  const f4sp2 = (sp2 && handoffchar === " ") ? "+" : handoffchar;
 
-  // ── yscratch / yscratch2 — Aircraft.cs:407-428 ──────────────────────────
-  const yscratch = fp?.Scratchpad1 ? fp.Scratchpad1.padEnd(3) : destination;
-  let yscratch2;
-  if (fp?.Scratchpad2) yscratch2 = fp.Scratchpad2.padEnd(3) + "+";
-  else if (fp?.Scratchpad1) yscratch2 = fp.Scratchpad1.padEnd(3);
-  else yscratch2 = destination;
-
-  // ── type / reqalt — Aircraft.cs:430-450 ─────────────────────────────────
-  let type;
-  if (!fp?.AircraftType) type = `${String((dbSpeed / 10) | 0).padStart(2, "0")}${vfrchar}${catchar}`;
-  else if (fp.AircraftType.trim() !== "") type = fp.AircraftType.padEnd(4);
-  else type = `${String((dbSpeed / 10) | 0).padStart(2, "0")}${vfrchar}${catchar}`;
-  const reqalt = (fp?.RequestedAltitude > 0)
-    ? "R" + String((fp.RequestedAltitude / 100) | 0).padStart(3, "0")
+  // ── type / reqalt (field 5) ─────────────────────────────────────────────
+  const speedField = `${String((dbSpeed / 10) | 0).padStart(2, "0")}${vfrchar}${catchar}`;
+  const type = (fp?.AircraftType && fp.AircraftType.trim() !== "") ? fp.AircraftType.padEnd(4) : speedField;
+  // Requested altitude takes the type field's place while shown. F R A [E|I] Enter sets it for every
+  // FDB at this position, F R A [E|I] + slew for one track (TI 6191.409 §6.13.23-24); a per-track
+  // choice wins over the position-wide one.
+  const showReqAlt = t._showReqAlt ?? (window.prefSet?.ShowRequestedAltitude !== false);
+  // "++ddd" + slew sets it at this scope (§5.6.3; "++000" removes it), over the flight plan's.
+  const reqAltFt = t._reqAltOverride ?? fp?.RequestedAltitude;
+  const reqalt = (reqAltFt > 0 && showReqAlt)
+    ? "R" + String((reqAltFt / 100) | 0).padStart(3, "0")
     : type;
 
-  // ── FDB line-2 variants — Aircraft.cs:452-460 ───────────────────────────
-  // EXACT DGScope composition. Variant 3 deliberately drops handoffchar in
-  // the yscratch2.Length===4 branch (cs:458 `yscratch2 + type`); previous
-  // port had a deviation here, removed.
+  // ── FDB line-2 variants — character columns ─────────────────────────────
+  //   0-2  field 3 (altitude / scratchpad 1 / scratchpad 2)
+  //   3    field 4: handoff recipient, "*" pilot-reported altitude, "+" scratchpad 2
+  //   4-   field 5: speed 4-5, flight rules 6 (V/E), category 7; or type; or R###
+  // A real STARS handoff ("027Q08VI", N157MR) has the handoff letter right after the
+  // altitude and the speed right after it, as do the older CRC figures ("090 29 H",
+  // "140*16"). Field 4 is one column because CRC adapts one-character TCPs.
   const speed10 = String((dbSpeed / 10) | 0).padStart(2, "0");
-  const fdb1line2 = `${altstring}${handoffchar}${speed10}${vfrchar}${catchar} `;
-  const fdb2line2 = `${yscratch}${handoffchar}${reqalt} `;
-  let fdb3line2;
-  if (!yscratch2)                  fdb3line2 = `${yscratch}${handoffchar}${type} `;
-  else if (yscratch2.length === 4) fdb3line2 = `${yscratch2}${type}`;            // cs:458 — no handoffchar
-  else                              fdb3line2 = `${yscratch2}${handoffchar}${type} `;
+  const fdb1line2 = `${altstring}${handoffchar}${speed10}${vfrchar}${catchar}`;
+  const fdb2line2 = `${yscratch}${handoffchar}${type}`;
+  const fdb3line2 = `${yscratch2}${sp2 ? f4sp2 : handoffchar}${reqalt}`;
 
   // ── Mode (FDB / LDB) — Aircraft.cs:464 ─────────────────────────────────
   // DGScope: `if (FDB || ShowCallsignWithNoSquawk)` else LDB. We compute
@@ -1536,7 +1645,15 @@ function buildDataBlock(t, fp) {
     let line1 = "";
     if (fp?.Callsign && !t.ShowCallsignWithNoSquawk) line1 = fp.Callsign;
     else if (t.Squawk) line1 = t.Squawk;
+    // Field 2, right after the ACID: alert inhibit indicators (Rev 30 Fig. 2-20): "*" MSAW
+    // inhibited, "Δ" CA or MCI inhibited (cainhib.js), "+" both.
+    const caInh = !!window.StarsCaInhibit?.delta(t.Guid);
+    if (line1 && (t._msawInhibited || caInh)) line1 += t._msawInhibited ? (caInh ? "+" : "*") : "Δ";
     lines.push(line1);
+    // ●/○ before the ACID (Rev 30 Fig. 2-20 field 1). Drawn in the cell left of the block so the
+    // ACID stays in column 0 over the altitude, as in the figure's format line.
+    const g = line1 ? adsbGlyph(t) : null;
+    if (g) lines.adsbGlyph = { line: 0, filled: g === "filled" };
 
     // ── FDB line 2 — Aircraft.cs:511-515 (when FDB), else cs:541-554 ─────
     if (dataBlockMode(t, fp) === "FDB") {
@@ -1544,13 +1661,22 @@ function buildDataBlock(t, fp) {
       lines.push(variants[ClockPhase.phase] ?? fdb1line2);
 
       // ── FDB line 3 — Aircraft.cs:516-537 ─────────────────────────────
-      //   AssignedSquawk mismatch → "{squawk} {assigned}"
-      //   else if ATPAMileageNow → mileage.toFixed(2)
-      //   else                   → " "
       const assigned = fp?.AssignedSquawk ? String(fp.AssignedSquawk).padStart(4, "0") : "";
-      if (assigned && t.Squawk !== assigned) lines.push(`${t.Squawk ?? ""} ${assigned}`);
-      else if (t.ATPAMileageNow != null)     lines.push(Number(t.ATPAMileageNow).toFixed(2));
-      else                                    lines.push(" ");
+      // Line 3 is two fields side by side (Rev 30 Fig. 2-20, "66666 7777"), each time-sharing
+      // when more than one of its conditions applies. Field 6: reported beacon code in a
+      // mismatch, ATPA in-trail distance, DA (ADS-B duplicate target address). Field 7: the
+      // assigned beacon code in a mismatch (blinking), assigned altitude "A###" (entered as
+      // "+ddd" + slew, §5.6.3).
+      const mismatch = !!(assigned && t.Squawk !== assigned);
+      const f6 = [], f7 = [];
+      if (mismatch) f6.push(t.Squawk ?? "");
+      if (t.ATPAMileageNow != null) f6.push(Number(t.ATPAMileageNow).toFixed(2));
+      if (daShown(t)) f6.push("DA");
+      if (mismatch) f7.push(Math.floor(Date.now() / 500) % 2 === 0 ? assigned : "    ");
+      if (t._assignedAlt != null) f7.push("A" + String((t._assignedAlt / 100) | 0).padStart(3, "0"));
+      const f6s = f6.length ? f6[ClockPhase.phase % f6.length] : "";
+      const f7s = f7.length ? f7[ClockPhase.phase % f7.length] : "";
+      lines.push(f7s ? `${f6s.padEnd(5)} ${f7s}` : (f6s || " "));
     } else {
       // ShowCallsignWithNoSquawk but not FDB — Aircraft.cs:541-554.
       // Line 2 is the altstring + handoff + vfr + cat triplet (no time-share).
@@ -1563,9 +1689,14 @@ function buildDataBlock(t, fp) {
     }
   } else {
     // ── LDB — Aircraft.cs:581-630 ───────────────────────────────────────
-    if (prefSet.LdbBeaconCodesInhibited && !t.ShowCallsignWithNoSquawk) {
+    const isPdb = !t.ShowCallsignWithNoSquawk && !!fp?.Callsign && !!(fp.Owner || t.PositionInd);
+    // LDB line 2 (TI 6191.409 Rev 30 Fig. 2-23): field 3 Mode-C altitude, field 4 two blanks, field 5
+    // ground speed — "2234 / 120 15". The flight-rules and category characters DGScope put
+    // here belong to a flight plan, which an unassociated track does not have.
+    const ldbLine2 = `${modeCAlt}  ${speed10}`;
+    if (prefSet.LdbBeaconCodesInhibited && !t.ShowCallsignWithNoSquawk && !isPdb) {
       // BCB inhibited (cs:584-589): altitude line + 2 padding lines.
-      lines.push(`${altstring}${handoffchar}${vfrchar}${catchar}`);
+      lines.push(ldbLine2);
       lines.push("     ");
       lines.push("     ");
     } else if (t.ShowCallsignWithNoSquawk) {
@@ -1573,10 +1704,37 @@ function buildDataBlock(t, fp) {
       lines.push(t.Squawk ?? "");
       lines.push(`${altstring}${handoffchar}${vfrchar}${catchar}`);
       lines.push(t.Callsign ?? "");
+    } else if (isPdb) {
+      // Partial data block (CRC "Partial Data Blocks (PDB)", Fig. 29 and Table 9):
+      // an associated track owned by another position shows ONE line — line 2 of
+      // an FDB, altitude and ground speed ("072 28"), the altitude time-sharing
+      // with the scratchpads. DGScope has no PDB tier and drew these as an LDB
+      // (beacon code over altitude), which is what an UNassociated track looks like.
+      // TI 6191.409 Rev 30 Fig. 2-22: field 1 is "Mode-C altitude or Pilot reported altitude or
+      // Scratchpad #1" (scratchpad 2 is an FDB-only field), field 2 the receiving handoff TCP,
+      // field 3 ground speed followed by "V" for VFR and the aircraft category ("085 H"), and
+      // field 4 "ID" when Ident is received.
+      const pads = [altstring];
+      if (fp.Scratchpad1 && !altPinned) pads.push(fp.Scratchpad1.padEnd(3));
+      const left = pads[ClockPhase.phase % pads.length] ?? altstring;
+      const pdbRules = (fp.FlightRules && fp.FlightRules[0] === "V") ? "V" : "";
+      const pdbCat = fp.Category || fp.WakeCategory || "";
+      const f3 = prefSet.PdbGroundSpeed !== false
+        ? `${speed10}${pdbRules || " "}${pdbCat}`
+        : `${pdbRules}${pdbCat}`;
+      lines.push((t.Ident ? `${left}${handoffchar}${f3.padEnd(4)}ID` : `${left}${handoffchar}${f3}`).trimEnd());
+      // ●/○ before the altitude (Rev 30 Fig. 2-22).
+      const g = adsbGlyph(t);
+      if (g) lines.adsbGlyph = { line: 0, filled: g === "filled" };
     } else {
-      // Normal LDB (cs:611-628): squawk + altitude + blank.
-      lines.push(t.Squawk ?? "");
-      lines.push(`${altstring}${handoffchar}${vfrchar}${catchar}`);
+      // Normal LDB (cs:611-628): squawk + altitude + blank. With no beacon code
+      // (often ADS-B-only surface targets) the code line is dropped so the altitude
+      // sits at the leader end, as in CRC's altitude-only LDB ("030", Table 9) —
+      // an empty first line left the leader pointing at nothing.
+      // "ID" follows the beacon code when SPI is received (Rev 30 Fig. 2-23, field 1; the manual has it
+      // flash, drawn steady here like the FDB's ID).
+      if (t.Squawk) lines.push(t.Ident ? `${t.Squawk} ID` : t.Squawk);
+      lines.push(ldbLine2);
       lines.push("     ");
     }
   }
@@ -1626,6 +1784,9 @@ function dataBlockMode(t, fp) {
   // position — or after you took ownership of it.
   // ForceQuickLook auto-FDB regardless of association (set by **<pos>).
   if (t._forceQuickLook) return "FDB";
+  // MULTI FUNC E (TI 6191.409 §4.14.9): every overflight (en route status: a plan with both an
+  // entry and an exit fix) shows a Full data block. Cold start default is off.
+  if (prefSet.ForceOverflightFdb && fp && String(fp.EntryFix || "").trim() && String(fp.ExitFix || "").trim()) return "FDB";
   // Owned (sticky bool) auto-promotes to FDB per Aircraft.cs:119-136 FDB
   // getter — Owned && !QuickLook → _fdb = true. The sticky bool is set in
   // drawTracks pre-pass (cs:6172-6173) when PositionInd or PendingHandoff
@@ -1656,9 +1817,7 @@ function dataBlockMode(t, fp) {
   return "LDB";
 }
 
-// Leader-direction offset (RadarWindow.cs OffsetDatablockLocation, ~5750+).
-// Returns the pixel offset from target center to the data block top-left/right
-// corner. dataBlockOffset = (0.5 + LeaderLength) × charHeight.
+// Leader direction (keypad enum) → unit-ish screen vector; see dbLayout.
 function leaderDirToVector(dir) {
   switch (dir) {
     case 1: return { x: -1, y: -1 }; // NW
@@ -1705,78 +1864,130 @@ function ldrEnum(v) {
   return 2; // 0/undefined/unknown → N
 }
 
-// Block top-left {x,y,w,h} for a given leader direction — mirrors the switch in
-// drawDataBlockAndLeader (block position only), used by autoOffsetPass to test placements.
-function blockOrigin(screen, w, h, dir) {
-  const charHeight = prefSet.CharSize.DataBlock + 2;
-  const off = (0.5 + prefSet.LeaderLength) * charHeight;
-  const dOff = off * Math.SQRT2 / 2;
-  const sr = prefSet.CharSize.Position * 0.5;
-  const pL = screen.x - sr, pR = screen.x + sr, pT = screen.y - sr, pB = screen.y + sr;
-  const SF = charHeight * 2.5, SN = charHeight * 1.25;
-  let x, y;
-  switch (dir) {
-    case 2: x = screen.x - w / 2; y = pT - off + SN - h; break;   // N
-    case 8: x = screen.x - w / 2; y = pB + off + SF - h; break;   // S
-    case 6: x = pR + off;         y = screen.y + SF - h; break;   // E
-    case 4: x = pL - off - w;     y = screen.y + SF - h; break;   // W
-    case 3: x = pR + dOff;        y = pT - dOff + SN - h; break;  // NE
-    case 9: x = pR + dOff;        y = pB + dOff + SF - h; break;  // SE
-    case 1: x = pL - dOff - w;    y = pT - dOff + SN - h; break;  // NW
-    case 7: x = pL - dOff - w;    y = pB + dOff + SF - h; break;  // SW
-    default: x = pR + off;        y = screen.y + SF - h;          // default E
-  }
-  return { x, y, w, h };
+// ── Data block geometry — measured off the CRC STARS docs ────────────────────
+// Every figure in CRC's "Data Blocks" section (Figs. 29-34, Table 9) was measured
+// in units of one character advance P (the font is monospaced):
+//   • line pitch                         1.31 P   (DGScope's fontSize+2 ran ~2 P)
+//   • the leader ENDS at the vertical middle of line 1 — never at a block corner
+//   • text starts 0.3 P (ink) to the right of the leader, block left-justified
+//   • the leader starts at the edge of the position symbol, pointing the leader
+//     direction; at the default length it is ~2.5 P long (Fig. 30), and ~0.9 P at
+//     the shortest (Fig. 33), i.e. (0.5 + LeaderLength) × 1.7 P
+//   • for N and S the leader is vertical with the block to its RIGHT (Figs. 29-34
+//     are all drawn that way) — not centered over the target as DGScope does
+// Blocks on the left (NW/W/SW) mirror it: same leader, block ending 0.3 P left of
+// the leader end, still left-justified so the columns of every line line up.
+// The old code also assumed an advance of 0.55 em; FixedDemiBold's is 0.75 em, so
+// every block was ~27% wider than the box it was positioned and collision-tested with.
+const DB_LINE_PITCH = 1.31;   // × advance
+const DB_TEXT_GAP   = 0.25;   // × advance, leader to the text cell (0.3 P to the ink)
+const DB_LEADER_K   = 1.7;    // × advance per (0.5 + LeaderLength)
+function dbMetrics() {
+  const fontSize = prefSet.CharSize.DataBlock;
+  ctx.font = `${fontSize}px FixedDemiBold, ui-monospace, "Cascadia Mono", monospace`;
+  const adv = ctx.measureText("0").width || fontSize * 0.75;
+  // actualBoundingBoxAscent is measured from the CURRENT textBaseline. The canvas is
+  // usually left on "top" (or "middle"), which made the cap height ~0 and put the
+  // leader at the bottom of line 1 instead of its middle — so measure on "alphabetic".
+  const prevBaseline = ctx.textBaseline;
+  ctx.textBaseline = "alphabetic";
+  const cap = ctx.measureText("D").actualBoundingBoxAscent || fontSize * 0.76;
+  ctx.textBaseline = prevBaseline;
+  return { fontSize, adv, cap, lineH: Math.round(adv * DB_LINE_PITCH) };
+}
+// Layout for one block: leader start/end, the x where text starts (left edge), the
+// baseline of line 1, and the block rect {x,y,w,h} (lines 1..n) for auto-offset.
+function dbLayout(screen, lines, dir, m) {
+  const v = leaderDirToVector(dir);
+  const len = Math.hypot(v.x, v.y) || 1;
+  const ux = v.x / len, uy = v.y / len;
+  const r = prefSet.CharSize.Position * 0.5;               // position-symbol radius
+  const leaderLen = (0.5 + prefSet.LeaderLength) * DB_LEADER_K * m.adv;
+  const sx = screen.x + ux * r, sy = screen.y + uy * r;
+  const ex = sx + ux * leaderLen, ey = sy + uy * leaderLen;
+  const cols = Math.max(1, ...lines.map(l => l.trimEnd().length));
+  const w = cols * m.adv;
+  const gap = DB_TEXT_GAP * m.adv;
+  const left = v.x < 0;                                    // NW / W / SW
+  const textX = left ? ex - gap - w : ex + gap;
+  const baseline1 = ey + m.cap / 2;                        // leader → middle of line 1
+  const top = baseline1 - m.cap - (m.lineH - m.cap) / 2;
+  return {
+    leaderStartX: sx, leaderStartY: sy, leaderEndX: ex, leaderEndY: ey,
+    textX, baseline1, rect: { x: textX, y: top, w, h: lines.length * m.lineH },
+  };
 }
 
-// Auto-offset (F7 O E) — RadarWindow.cs:6311-6385. For each FDB track with no explicit leader
-// direction, try the 8 directions and pick the one with the fewest conflicts (data-block overlaps
-// with other FDBs +2, target-symbol overlaps +1); store it on t._autoLeaderDir. Runs once per frame
-// before the draw pass. When off, clears the assignments so blocks return to their base direction.
+// Auto-offset (F7 O E). DGScope (RadarWindow.cs:6311-6385) re-picked every block's direction
+// each frame by a conflict count, so blocks jumped around; the real STARS rule is not published.
+// Since 2026-12-21 (owner's ask) it runs the shared engine used by ERAM and ASDE-X
+// (shared/auto-offset.js): a block keeps its preferred leader direction until it conflicts,
+// then takes the first free direction and holds it AUTO_OFF_HOLD_MS; it avoids every target
+// symbol and history dot when any direction can; the margin grows as the range shrinks and
+// shrinks as the blocks fill the screen. Blocks with an explicit leader direction never move
+// and the others work around them. Off: assignments clear and blocks return to their base.
+const AUTO_OFF_HOLD_MS = 10000;
+const autoOffState = { pos: new Map(), movedAt: new Map() };
 function autoOffsetPass(suppressed) {
   if (!window.starsState?.AutoOffset) {
     for (const t of tracks.values()) t._autoLeaderDir = null;
+    autoOffState.pos.clear(); autoOffState.movedAt.clear();
     return;
   }
-  const fontSize = prefSet.CharSize.DataBlock;
-  ctx.font = `${fontSize}px FixedDemiBold, ui-monospace, monospace`;
-  const charHeight = fontSize + 2, charWidth = fontSize * 0.55;
+  const A = SwimAutoOffset;
+  const m = dbMetrics();
   const sr = prefSet.CharSize.Position * 0.5;
-  const items = [];
+  const now = performance.now();
+  const movable = [], fixed = [];
   for (const t of tracks.values()) {
-    if (!t.Location || suppressed.has(t.Guid) || t.IsOnGround) continue;
-    const fp = trackToFp.get(t.Guid);
-    if (dataBlockMode(t, fp) !== "FDB") continue;
+    if (!t.Location || suppressed.has(t.Guid)) continue;
     const pos = displayPos(t); if (!pos) continue;
     const screen = geoToScreen(pos);
+    // Every target symbol and history dot is an obstacle, whatever its block.
+    fixed.push({ x: screen.x - sr, y: screen.y - sr, w: sr * 2, h: sr * 2, wt: A.W_TARGET });
+    for (const hr of t.History || []) {
+      if (!hr || !hr.GeoLocation) continue;
+      const p = geoToScreen(hr.GeoLocation);
+      fixed.push({ x: p.x - 3, y: p.y - 3, w: 6, h: 6, wt: A.W_HIST });
+    }
+    if (t.IsOnGround) continue;
+    const fp = trackToFp.get(t.Guid);
+    if (dataBlockMode(t, fp) !== "FDB") { t._autoLeaderDir = null; continue; }
     const lines = buildDataBlock(t, fp);
     if (!lines.length) continue;
-    const w = Math.max(...lines.map(l => l.length)) * charWidth, h = lines.length * charHeight;
     const base = effectiveLeaderDir(t, fp);
-    const explicit = !!(t._leaderOverride || fp?.LDRDirection);
-    items.push({ t, fp, screen, w, h, base, explicit,
-      target: { x: screen.x - sr, y: screen.y - sr, w: sr * 2, h: sr * 2 },
-      rect: blockOrigin(screen, w, h, base) });
-  }
-  const overlap = (a, b) => a.x < b.x + b.w && a.x + a.w > b.x && a.y < b.y + b.h && a.y + a.h > b.y;
-  const order = [2, 6, 8, 4, 3, 9, 1, 7];   // N,E,S,W,NE,SE,NW,SW
-  for (const it of items) {
-    if (it.explicit) { it.t._autoLeaderDir = null; continue; }
-    let best = it.base, bestC = Infinity;
-    const dirs = [it.base, ...order.filter(d => d !== it.base)];
-    for (const dir of dirs) {
-      const r = blockOrigin(it.screen, it.w, it.h, dir);
-      let c = 0;
-      for (const o of items) {
-        if (o === it) continue;
-        if (overlap(r, o.rect)) c += 2;
-        if (overlap(r, o.target)) c += 1;
-      }
-      if (c < bestC) { bestC = c; best = dir; }
-      if (c === 0) break;
+    if (t._leaderOverride || fp?.LDRDirection) {
+      t._autoLeaderDir = null;
+      autoOffState.pos.delete(String(t.Guid));
+      fixed.push(dbLayout(screen, lines, base, m).rect);
+      continue;
     }
-    it.t._autoLeaderDir = best;
-    it.rect = blockOrigin(it.screen, it.w, it.h, best);   // subsequent tracks avoid the chosen slot
+    movable.push({ id: String(t.Guid), t, screen, lines, base });
+  }
+  let blocksArea = 0;
+  const rects = new Map();
+  const rectFor = (e, dir) => {
+    const k = e.id + ':' + dir;
+    let r = rects.get(k);
+    if (!r) rects.set(k, (r = dbLayout(e.screen, e.lines, dir, m).rect));
+    return r;
+  };
+  for (const e of movable) { const r = rectFor(e, e.base); blocksArea += r.w * r.h; }
+  // Range 64 NM is the wide end of the margin; each halving of the range adds 1 px.
+  const room = A.roomForZoom(Math.log2(512 / Math.max(1, prefSet.Range)), 3);
+  const order = [2, 6, 8, 4, 3, 9, 1, 7];   // N,E,S,W,NE,SE,NW,SW (DGScope's order after the base)
+  A.place({
+    entries: movable, obstacles: fixed, rectFor,
+    order: (e) => [e.base, ...order.filter((d) => d !== e.base)],
+    initial: (e) => e.base,
+    state: autoOffState, now, holdMs: AUTO_OFF_HOLD_MS,
+    pad: A.pad(room, blocksArea, view.W * view.H),
+  });
+  const seen = new Set(movable.map((e) => e.id));
+  for (const id of [...autoOffState.pos.keys()]) if (!seen.has(id)) { autoOffState.pos.delete(id); autoOffState.movedAt.delete(id); }
+  for (const e of movable) {
+    const d = autoOffState.pos.get(e.id);
+    e.t._autoLeaderDir = d != null && d !== e.base ? d : null;
   }
 }
 
@@ -1786,135 +1997,11 @@ function drawDataBlockAndLeader(t, fp, posNow) {
   const lines = buildDataBlock(t, fp);
   if (lines.length === 0) return;
 
-  const fontSize = prefSet.CharSize.DataBlock;
-  ctx.font = `${fontSize}px FixedDemiBold, ui-monospace, "Cascadia Mono", monospace`;
-  const charHeight = fontSize + 2;
-  const charWidth  = fontSize * 0.55;
-
-  // ── OffsetDatablockLocation — RadarWindow.cs:4044-4046 + 5765-5828 ─────
-  // dataBlockOffsetScale = Font.Height * pixelScale     (cs:4044)
-  // dataBlockOffset      = (0.5 + LeaderLength) * scale (cs:4045)
-  // dataBlockDiagonalOffset = dataBlockOffset * √2/2    (cs:4046)
-  //
-  // PLATFORM NOTE: DGScope renders in OpenGL Y-UP (geoToScreen at cs:4037-
-  // 4040 has positive Y scale; higher lat = north = higher Y). RectangleF
-  // .Bottom is therefore the NORTH edge (higher Y) and adding offset moves
-  // FURTHER NORTH. Canvas is Y-DOWN, so a literal "Bottom + offset"
-  // translation goes SOUTH. We translate by direction-vector semantics:
-  // the visual placement is identical to DGScope per LeaderDirection name.
-  const dataBlockOffsetScale    = charHeight;
-  const dataBlockOffset         = (0.5 + prefSet.LeaderLength) * dataBlockOffsetScale;
-  const dataBlockDiagonalOffset = dataBlockOffset * Math.SQRT2 / 2;
-  const symbolRadius = prefSet.CharSize.Position * 0.5;
+  const m = dbMetrics();
   const screen = geoToScreen(posNow);
-  const posLeft   = screen.x - symbolRadius;
-  const posRight  = screen.x + symbolRadius;
-  const posTop    = screen.y - symbolRadius;     // canvas: top = lower Y = north visually
-  const posBottom = screen.y + symbolRadius;     // canvas: bottom = higher Y = south
-
-  const blockWidth  = Math.max(...lines.map(l => l.length)) * charWidth;
-  const blockHeight = lines.length * charHeight;
-
-  // Block top-left + leader start/end per direction.
-  //
-  // DGScope translation: TransparentLabel.LocationF is the label's BOTTOM-
-  // LEFT in OpenGL Y-up (verified at cs:6449-6459 where the quad vertices
-  // are (x, y) → (x, y+height) with y+height being visually higher).
-  // RadarWindow.cs:5773-5828 sets blockLocation.Y per direction, then
-  // cs:5862 unconditionally subtracts 2.5*dataBlockOffsetScale from it.
-  // In Y-up "Y -= 2.5*scale" means the label shifts visually DOWN — in
-  // canvas Y-down (where label coord is top-left, not bottom-left), the
-  // equivalent shift is "blockY += 2.5*scale" applied AFTER converting
-  // label-bottom-Y to label-top-Y via "- blockHeight".
-  //
-  // Net for canvas:  blockY = canvasLabelBottom - blockHeight
-  //                  canvasLabelBottom = (visual position of DGScope label
-  //                                       bottom translated to canvas Y)
-  //
-  // For N direction: DGScope label bottom (Y-up) = posBottom_yup + offset
-  //                  − 2.5*scale = symbol_visual_top + 1.5*scale − 2.5*scale
-  //                  = symbol_visual_top − 1*scale (visually 1 scale below
-  //                  symbol top, i.e. INSIDE the symbol vertically by 1
-  //                  char-height — DGScope's actual block placement OVERLAPS
-  //                  the symbol slightly for the N-family).
-  //                  Canvas equivalent: posTop + 1*scale.
-  //                  blockY = posTop + 1*scale − blockHeight  (= posTop −
-  //                  (lines−1)*scale for 3-line FDB).
-  //
-  // For E/W (cardinal horizontal): DGScope leaves blockLocation.Y at
-  // LocationF.Y (target Y in Y-up) then -=2.5*scale → label bottom
-  // visually 2.5 scale below target. Canvas: blockLabelBottom = screen.y
-  // + 2.5*scale → blockY = screen.y + 2.5*scale − blockHeight.
-  // SHIFT — DGScope RadarWindow.cs:5862 unconditional `-=2.5*scale`.
-  // Per the commented guard at cs:5860, the author noted this shift makes
-  // N-family directions overlap the symbol; the canvas equivalent reduces
-  // the visible gap below what's comfortable. Apply SHIFT to S/SE/SW + E/W
-  // (where it pulls the label visually toward the symbol nicely), and the
-  // smaller SHIFT/2 to N-family so the gap stays reasonable.
-  const SHIFT_FULL = dataBlockOffsetScale * 2.5;
-  const SHIFT_N    = dataBlockOffsetScale * 1.25;
-  let blockX, blockY;
-  let leaderStartX, leaderStartY;
-  let leaderEndX,   leaderEndY;
-  switch (dir) {
-    case 2: /* N  — block above target */
-      blockX = screen.x - blockWidth / 2;
-      blockY = posTop - dataBlockOffset + SHIFT_N - blockHeight;
-      leaderStartX = screen.x;    leaderStartY = posTop;
-      leaderEndX   = screen.x;    leaderEndY   = posTop - dataBlockOffset;
-      break;
-    case 8: /* S  — block below */
-      blockX = screen.x - blockWidth / 2;
-      blockY = posBottom + dataBlockOffset + SHIFT_FULL - blockHeight;
-      leaderStartX = screen.x;    leaderStartY = posBottom;
-      leaderEndX   = screen.x;    leaderEndY   = posBottom + dataBlockOffset;
-      break;
-    case 6: /* E  — block right */
-      blockX = posRight + dataBlockOffset;
-      blockY = screen.y + SHIFT_FULL - blockHeight;
-      leaderStartX = posRight;    leaderStartY = screen.y;
-      leaderEndX   = blockX;      leaderEndY   = screen.y;
-      break;
-    case 4: /* W  — block left */
-      blockX = posLeft - dataBlockOffset - blockWidth;
-      blockY = screen.y + SHIFT_FULL - blockHeight;
-      leaderStartX = posLeft;     leaderStartY = screen.y;
-      leaderEndX   = blockX + blockWidth; leaderEndY = screen.y;
-      break;
-    case 3: /* NE — block upper-right */
-      blockX = posRight + dataBlockDiagonalOffset;
-      blockY = posTop   - dataBlockDiagonalOffset + SHIFT_N - blockHeight;
-      leaderStartX = posRight;    leaderStartY = posTop;
-      leaderEndX   = blockX;      leaderEndY   = posTop - dataBlockDiagonalOffset;
-      break;
-    case 9: /* SE — block lower-right */
-      blockX = posRight  + dataBlockDiagonalOffset;
-      blockY = posBottom + dataBlockDiagonalOffset + SHIFT_FULL - blockHeight;
-      leaderStartX = posRight;    leaderStartY = posBottom;
-      leaderEndX   = blockX;      leaderEndY   = posBottom + dataBlockDiagonalOffset;
-      break;
-    case 1: /* NW — block upper-left */
-      blockX = posLeft - dataBlockDiagonalOffset - blockWidth;
-      blockY = posTop  - dataBlockDiagonalOffset + SHIFT_N - blockHeight;
-      leaderStartX = posLeft;     leaderStartY = posTop;
-      leaderEndX   = blockX + blockWidth; leaderEndY = posTop - dataBlockDiagonalOffset;
-      break;
-    case 7: /* SW — block lower-left */
-      blockX = posLeft   - dataBlockDiagonalOffset - blockWidth;
-      blockY = posBottom + dataBlockDiagonalOffset + SHIFT_FULL - blockHeight;
-      leaderStartX = posLeft;     leaderStartY = posBottom;
-      leaderEndX   = blockX + blockWidth; leaderEndY = posBottom + dataBlockDiagonalOffset;
-      break;
-    default:
-      blockX = posRight + dataBlockOffset;
-      blockY = screen.y + SHIFT_FULL - blockHeight;
-      leaderStartX = posRight;    leaderStartY = screen.y;
-      leaderEndX   = blockX;      leaderEndY   = screen.y;
-  }
-  // padLeft = block extends to the left of the target (text right-aligned
-  // so it hugs the leader-side edge — matches DGScope's PadLeft(9) in
-  // Aircraft.cs:485-498 for the W/NW/SW direction cases).
-  const padLeft = blockX + blockWidth <= screen.x;
+  const L = dbLayout(screen, lines, dir, m);
+  const charHeight = m.lineH;
+  const { leaderStartX, leaderStartY, leaderEndX, leaderEndY } = L;
 
   // Data-block color priority — from RadarWindow.cs:5436-5468, with the first branch
   // deliberately dropped (see the SPC note below; CRC gives no block color for one):
@@ -1960,8 +2047,8 @@ function drawDataBlockAndLeader(t, fp, posNow) {
   // copied it. CRC does not: an SPC is "the associated two-character identifier
   // will be displayed in the first line of the data block", plus an SSA entry and a
   // tone — and CRC's only red data-block item is CA, "blinking red in the top line".
-  // The two-char id IS drawn red below (matching the SSA's red `RF EM` line); the
-  // rest of the block keeps its ownership color.
+  // The two-char id is drawn on line 0 below, red for a primary SPC and yellow for a
+  // secondary one (TI 6191.409 §2.12); the rest of the block keeps its ownership color.
   //
   // This is not pedantry about a shade. White-vs-green is *whose aircraft it is*, and
   // reddening the block threw that away precisely when it matters most — an emergency
@@ -1981,20 +2068,20 @@ function drawDataBlockAndLeader(t, fp, posNow) {
   // Flash visual handled via dbBright above — TransparentLabel dims to
   // half-intensity on the OFF phase rather than hiding (cs:74-87). The
   // 750ms cadence comes from FlashTimer (TransparentLabel.cs:38).
-  ctx.textBaseline = "top";
-  ctx.textAlign = padLeft ? "right" : "left";
-  // textX = side of the block closest to the target = block's leader-side edge.
-  const textX = padLeft ? (blockX + blockWidth) : blockX;
-  // Pad callsign when right-aligned (DGScope's PadLeft(9) — keeps short callsigns
-  // aligned with the rest of the block when text-align=right).
-  if (padLeft && lines.length > 0) {
-    lines[0] = lines[0].padStart(9);
-  }
+  // All lines left-justified at the block's left edge, so columns line up whichever
+  // side of the target the block is on (see dbLayout).
+  ctx.textBaseline = "alphabetic";
+  ctx.textAlign = "left";
+  const textX = L.textX;
   // Brightness category per RadarWindow.cs:6391-6399 — Owned → FullDataBlocks,
   // other FDB → OtherFDBs, LDB → LimitedDataBlocks. The collapsed
   // Brightness.DataBlock alias is only kept for renderers that haven't been
   // split yet.
   const dbMode = dataBlockMode(t, fp);
+  // ATPA (TI 6191.409 Table B-1, pp. B-2 and B-3): a full data block in caution is yellow, in alert
+  // orange, owned or not. The two colors were defined and never used; the block stayed green/white.
+  if (dbMode === "FDB" && t._atpaStatus === 3) baseColor = COLORS.ATPAAlert;
+  else if (dbMode === "FDB" && t._atpaStatus === 2) baseColor = COLORS.ATPACaution;
   const dbBrightBase = ownedSticky
     ? prefSet.Brightness.FullDataBlocks
     : (dbMode === "FDB" ? prefSet.Brightness.OtherFDBs
@@ -2017,40 +2104,137 @@ function drawDataBlockAndLeader(t, fp, posNow) {
   // render it on its own line so the callsign + altitude lines never shift
   // horizontally when an annotation appears/blinks (the previous inline-
   // prefix approach jiggled the callsign as CA blinked).
-  ctx.textAlign = padLeft ? "right" : "left";
   const line0 = buildLineZero(t);
-  if (line0.text) {
-    const y = blockY - charHeight;
-    // Blink — CRC: "blinking red until acknowledged then solid red". Items
-    // with their own acked flag survive the blink test.
-    const blinkPhase = (Date.now() % 1000) < 500;
-    const showAll = line0.allAcked || blinkPhase;
-    if (showAll) {
-      ctx.fillStyle = adjusted(COLORS.Emerg, dbBright);
-      ctx.fillText(line0.text, textX, y);
-    } else if (line0.solidText) {
-      // Mixed: acked items stay solid, unacked blink (currently OFF).
-      ctx.fillStyle = adjusted(COLORS.Emerg, dbBright);
-      ctx.fillText(line0.solidText, textX, y);
+  if (line0.length) {
+    const y = L.baseline1 - charHeight;
+    // Unacknowledged items flash; acknowledged ones are steady. Items are drawn one at a
+    // time so a red alert and a yellow caution can share the line.
+    const blinkOn = (Date.now() % 1000) < 500;
+    const cw = ctx.measureText("0").width;
+    let col = 0;
+    for (let i = 0; i < line0.length; i++) {
+      const it = line0[i];
+      if (i > 0) {
+        ctx.fillStyle = adjusted(line0[i - 1].color === "yellow" ? COLORS.Pointout : COLORS.Emerg, dbBright);
+        ctx.fillText("/", textX + col * cw, y);
+        col += 1;
+      }
+      if (it.acked || blinkOn) {
+        ctx.fillStyle = adjusted(it.color === "yellow" ? COLORS.Pointout : COLORS.Emerg, dbBright);
+        ctx.fillText(it.text, textX + col * cw, y);
+      }
+      col += it.text.length;
     }
   }
   for (let i = 0; i < lines.length; i++) {
-    const y = blockY + i * charHeight;
+    const y = L.baseline1 + i * charHeight;
     ctx.fillStyle = normColor;
     ctx.fillText(lines[i], textX, y);
   }
+  if (lines.adsbGlyph) {
+    // A drawn circle rather than a ●/○ character: the data block font has no such glyph and a
+    // fallback font would not keep the monospace columns.
+    const gy = L.baseline1 + lines.adsbGlyph.line * charHeight - m.cap / 2;
+    const gx = textX - m.adv * 0.6;
+    const r = Math.max(1.5, m.cap * 0.32);
+    ctx.beginPath();
+    ctx.arc(gx, gy, r, 0, Math.PI * 2);
+    if (lines.adsbGlyph.filled) { ctx.fillStyle = normColor; ctx.fill(); }
+    else { ctx.strokeStyle = normColor; ctx.lineWidth = 1; ctx.stroke(); }
+    ctx.fillStyle = normColor;
+  }
+  drawSecondaryDataBlock(t, fp, lines, L, m, dir, normColor, line0.length > 0);
 
-  // Leader line — Aircraft.ConnectingLine (RadarWindow.cs:5913).
-  // Start = position-symbol edge (per direction, set above); End = data-
-  // block corner nearest the target. cs:4045 — LeaderLength=0 means
-  // dataBlockOffset shrinks to 0.5*scale so the gap closes; the line is
-  // still drawn (a 1-pixel adornment), matching DGScope.
+  // Leader line — from the position-symbol edge to the middle of line 1 (dbLayout).
+  // LeaderLength 0 still draws a short leader, as in CRC Fig. 33.
   ctx.strokeStyle = ctx.fillStyle;
   ctx.lineWidth = 1;
   ctx.beginPath();
   ctx.moveTo(leaderStartX, leaderStartY);
   ctx.lineTo(leaderEndX, leaderEndY);
   ctx.stroke();
+  ctx.textBaseline = "top";   // leave the state as this function always did
+}
+
+// ── Secondary data block — TI 6191.409 Rev 30 §2.12 (Fig. 2-21), §6.13.29-30 ──────────────
+// FLT DATA + slew with the right button toggles one track's SDB; a right-button slew with nothing
+// pending removes it. Only one SDB at a time. It sits on the side of the FDB away from the leader,
+// lines 2-3 beside FDB lines 2-3, and a box encloses FDB and SDB; with no data it is not drawn.
+// Its fields are TSAS tools that real STARS gets from TBFM. Here they come from TBFM MIS
+// (/api/tbfm/eram), the record with a runway schedule for this callsign and destination:
+//   field 2  "E" + time left to the runway ETA     field 3  "S" + time left to the runway STA
+//   (minutes, with m:ss under ten minutes). Field 4 (speed advisory fix) and field 5 (IAS) are
+//   blank: TBFM MIS carries no speed advisories and no IAS.
+const TBFM_POLL_MS_STARS = 15000;
+let _tbfmByCs = new Map();
+async function pollTbfmForSdb() {
+  if (!window.starsState?.sdbGuid || REPLAY_MODE || INCIDENT_ID) {
+    if (_tbfmByCs.size) _tbfmByCs = new Map();
+    return;
+  }
+  try {
+    const r = await fetch("/api/tbfm/eram");
+    if (!r.ok) return;
+    const j = await r.json();
+    const by = new Map();
+    for (const f of (j.flights || [])) {
+      if (!f.aid || !(f.staRwy || f.etaRwy)) continue;
+      const list = by.get(f.aid) || [];
+      list.push(f); by.set(f.aid, list);
+    }
+    _tbfmByCs = by;
+  } catch { /* keep the last answer */ }
+}
+setInterval(pollTbfmForSdb, TBFM_POLL_MS_STARS);
+window.starsPollTbfmForSdb = pollTbfmForSdb;
+
+function sdbTimeLeft(prefix, iso) {
+  if (!iso) return "";
+  const sec = Math.round((Date.parse(iso) - scopeNow()) / 1000);
+  if (!(sec >= 0)) return "";
+  if (sec < 600) return `${prefix}${Math.floor(sec / 60)}:${String(sec % 60).padStart(2, "0")}`;
+  return `${prefix}${Math.floor(sec / 60)}`;
+}
+// [line2, line3] of the SDB, or null when it has no data.
+function secondaryDataBlockLines(t, fp) {
+  const cs = fp?.Callsign;
+  if (!cs) return null;
+  const list = _tbfmByCs.get(cs);
+  if (!list) return null;
+  const dest = String(fp.Destination || "").toUpperCase().replace(/^K(?=[A-Z0-9]{3}$)/, "");
+  let best = null;
+  for (const f of list) {
+    if (dest && f.apt && f.apt !== dest) continue;
+    if (!best || (f.ageSec ?? 1e9) < (best.ageSec ?? 1e9)) best = f;
+  }
+  if (!best) return null;
+  const e = sdbTimeLeft("E", best.etaRwy), st = sdbTimeLeft("S", best.staRwy);
+  if (!e && !st) return null;
+  return [`${e.padEnd(5)} ${st}`.trimEnd(), ""];
+}
+window.starsSdbLines = secondaryDataBlockLines;
+
+function drawSecondaryDataBlock(t, fp, lines, L, m, dir, color, hasLine0) {
+  if (window.starsState?.sdbGuid !== t.Guid || dataBlockMode(t, fp) !== "FDB") return;
+  const sdb = secondaryDataBlockLines(t, fp);
+  if (!sdb) return;
+  const fdbLeftOfTarget = leaderDirToVector(dir).x < 0;
+  const gap = 2 * m.adv;
+  const sdbW = Math.max(...sdb.map(l => l.length)) * m.adv;
+  const sx = fdbLeftOfTarget ? L.rect.x - gap - sdbW : L.rect.x + L.rect.w + gap;
+  ctx.fillStyle = color;
+  for (let i = 0; i < sdb.length; i++) {
+    if (sdb[i]) ctx.fillText(sdb[i], sx, L.baseline1 + (i + 1) * m.lineH);
+  }
+  // Bounding box around FDB (with line 0 when shown) and SDB.
+  const pad = m.adv * 0.4;
+  const top = L.rect.y - (hasLine0 ? m.lineH : 0) - pad;
+  const x0 = Math.min(L.rect.x, sx) - pad;
+  const x1 = Math.max(L.rect.x + L.rect.w, sx + sdbW) + pad;
+  const y1 = L.rect.y + Math.max(L.rect.h, 3 * m.lineH) + pad;
+  ctx.strokeStyle = color;
+  ctx.lineWidth = 1;
+  ctx.strokeRect(Math.round(x0) + 0.5, Math.round(top) + 0.5, Math.round(x1 - x0), Math.round(y1 - top));
 }
 
 // ── Position symbol render ──────────────────────────────────────────────────
@@ -2063,6 +2247,20 @@ function drawDataBlockAndLeader(t, fp, posNow) {
 //        - else selectedSquawkChar    (SelectedBeaconCodes prefix match)
 //        - else "◇" if PrimaryOnly
 //        - else "*"
+// An untagged target with no beacon code: no flight plan, no callsign, and no
+// transponder code (blank or 0000). Hidden unless prefSet.ShowNoBeaconTargets.
+// A primary-only return is never hidden: DGScope always draws its target and its
+// diamond, and gives it no data block (cs:6657), so it is not the "* 000" clutter this
+// toggle was added for. Holding F1 un-hides the rest only when there is a callsign to
+// reveal (t.Callsign, the ADS-B enrichment).
+function isNoBeaconTarget(t, fp) {
+  if (fp?.Callsign) return false;
+  if (isPrimaryOnly(t)) return false;
+  if (t.ShowCallsignWithNoSquawk && t.Callsign) return false;
+  const sq = (t.Squawk || "").trim();
+  return !sq || sq === "0000";
+}
+
 function positionSymbolText(t, fp) {
   // Aircraft.cs:632-639 verbatim:
   //   if (!IsNullOrEmpty(PositionInd))  → PositionInd.Last().ToString()
@@ -2073,28 +2271,37 @@ function positionSymbolText(t, fp) {
   // t.PositionInd (TAIS track-side).
   const PositionInd = fp?.Owner || t.PositionInd;
   if (PositionInd && PositionInd.length > 0) return PositionInd.slice(-1);
-  // isSquawkSelected — Aircraft.cs:649-659. selectedSquawks list is set
-  // via F B <squawk>; selectedSquawkChar from PrefSet.SelectedBeaconCodeChar
-  // (defaults to ◽ U+25FD).
-  const sel = window.SSA?.selectedBeaconCodes;
-  if (sel && t.Squawk) {
-    for (const s of sel) {
-      if (t.Squawk.startsWith(s)) {
-        const code = prefSet.SelectedBeaconCodeChar;
-        return Number.isFinite(code) ? String.fromCharCode(code) : "□";
-      }
-    }
-  }
-  // VFR 1200 — Aircraft.cs:753-754, between isSquawkSelected and PrimaryOnly.
+  // Unassociated tracks — TI 6191.409 Table 2-11, "Position Symbols for Unassociated Targets":
+  //                       not code-selected   code-selected
+  //   valid Mode C              *                   □
+  //   no valid Mode C           +                   Δ
+  //   squawking 1200            V  (supersedes the categories above)
+  //   primary only              ◇  (hollow diamond)
+  // DGScope used □ for any selected code and * for everything else, and let a selected code
+  // beat 1200; the manual separates Mode C from non-Mode C and puts V first.
+  const altUnknown = (t.Altitude == null) || (t.Altitude.AltitudeType === 2);
+  // PrimaryOnly — Aircraft.cs:145-151.
+  if (isPrimaryOnly(t)) return "◇";
   if (t.Squawk === "1200") return "V";
-  // PrimaryOnly — Aircraft.cs:145-151:
-  //   IsNullOrEmpty(Squawk) && ModeSCode == 0 &&
-  //   (Altitude == null || Altitude.AltitudeType == AltitudeType.Unknown)
+  // isSquawkSelected — Aircraft.cs:649-659; selected codes come from F B <squawk>.
+  let selected = false;
+  const sel = window.SSA?.selectedBeaconCodes;
+  if (sel && t.Squawk) selected = sel.some(c => t.Squawk.startsWith(c));
+  if (altUnknown) return selected ? "Δ" : "+";
+  if (selected) {
+    const code = prefSet.SelectedBeaconCodeChar;
+    return Number.isFinite(code) ? String.fromCharCode(code) : "□";
+  }
+  return "*";
+}
+
+// PrimaryOnly — Aircraft.cs:246-252: no beacon code, no Mode S, no valid altitude.
+// (The server sends a TAIS primary's reportedAltitude 0 as no altitude.)
+function isPrimaryOnly(t) {
   const noBeacon   = !t.Squawk || t.Squawk === "0000";
   const noModeS    = !t.ModeSCode;
   const altUnknown = (t.Altitude == null) || (t.Altitude.AltitudeType === 2);
-  if (noBeacon && noModeS && altUnknown) return "◇";
-  return "*";
+  return noBeacon && noModeS && altUnknown;
 }
 
 function drawPosition(t, posNow) {
@@ -2102,23 +2309,9 @@ function drawPosition(t, posNow) {
   const p = geoToScreen(posNow);
   const px = p.x | 0, py = p.y | 0;
 
-  // ── Primary target return — RadarWindow.cs:6134-6175 (RadarType.FUSED) ──
-  // Draw current TargetReturn with its assigned color and fade (from C# sweep logic)
-  const now = scopeNow();
-  let brightness = prefSet.Brightness.PrimaryTargets;
-  if (t.TargetReturn?.Fading && t.TargetReturn?.FadeTime) {
-    const ageMs = now - (t.TargetReturn._createdAt ?? now);
-    const fadeMs = t.TargetReturn.FadeTime * 1000;
-    if (ageMs < fadeMs) {
-      const fadeRatio = 1 - (ageMs / fadeMs);
-      brightness = Math.round(brightness * fadeRatio);
-    }
-  }
-  const targetColor = t.TargetReturn?.ForeColor || COLORS.Return;
-  ctx.fillStyle = adjusted(targetColor, brightness);
-  ctx.beginPath();
-  ctx.arc(px, py, 3, 0, Math.PI * 2);
-  ctx.fill();
+  // DGScope (RadarWindow.cs:6134-6175) also drew a 3 px TargetReturn dot here, under the fused
+  // circle. The opaque circle used to hide it; with the circle's opacity it showed as a brighter
+  // center, and Fused mode shows only the one filled circle (TI 6191.409 Table 2-10), so it's gone.
 
   // ── PositionIndicator label — DGScope draws for ALL tracks via TWO loops:
   //   cs:6277-6285 (!FDB && acSet.Contains)  → drawn BEFORE data blocks
@@ -2131,31 +2324,52 @@ function drawPosition(t, posNow) {
   // Sticky Owned per cs:5612 — same flag the data-block color tier uses,
   // mirroring DGScope's Aircraft.Owned property read at PositionIndicator
   // color computation.
-  // Position indicator circle uses the same color as history trail (newest slot)
-  // with History brightness, not the data block colors.
-  const circleColor = HISTORY_COLORS[0];  // [30, 80, 200] — blue
+  // The circle is the fused-track symbol: TI 6191.409 Table B-1 "Search Target Extent /
+  // Fused-Track Symbol", 30,120,255 (COLORS.Return). It used to borrow history slot 0, which
+  // held that same blue until slot 0 was corrected to History 1 (30,80,200). History brightness.
+  const circleColor = COLORS.Return;
   ctx.fillStyle = adjusted(circleColor, prefSet.Brightness.History);
-  
+
   // Draw position indicator circle (filled circle around the letter)
-  // Radius scaled to fit the character size with padding
+  // Radius scaled to fit the character size with padding.
+  // TI 6191.409 p. 2-53: the fused symbol is "a filled circle (with adapted opacity)". The
+  // adapted value isn't published; FUSED_SYMBOL_OPACITY is ours, the owner chose
+  // solid (2026-12-21), as it was before #271.
   const circleRadius = (prefSet.CharSize.Position * 0.5) | 0;
+  const alpha0 = ctx.globalAlpha;
+  ctx.globalAlpha = alpha0 * FUSED_SYMBOL_OPACITY;
   ctx.beginPath();
   ctx.arc(px, py, circleRadius, 0, Math.PI * 2);
   ctx.fill();
-  
-  // Draw position letter text on top of the circle (white text with border, scaled down)
+  ctx.globalAlpha = alpha0;
+
+  // Position letter on top of the circle, with a thin black outline. Table 2-10 draws the letter
+  // plain; the outline is ours (owner, 2026-12-21) because green on the blue circle is hard to
+  // read without it. It was 1.5 px until #271 removed it; now 0.75 px. On "middle" this font's
+  // capitals ride high (about 1 px at the default size), so the letter is moved down to put its
+  // ink on the circle center.
   ctx.font = `${prefSet.CharSize.Position * 0.75}px FixedDemiBold, ui-monospace, monospace`;
   ctx.textBaseline = "middle";
   ctx.textAlign = "center";
-  
-  // Draw text border/stroke in black
-  ctx.strokeStyle = adjusted([0, 0, 0], prefSet.Brightness.PositionSymbols);
-  ctx.lineWidth = 1.5;
-  ctx.strokeText(positionSymbolText(t, fp), px, py);
-  
-  // Draw text fill in #CCCCCC (light gray)
-  ctx.fillStyle = adjusted([204, 204, 204], prefSet.Brightness.PositionSymbols);
-  ctx.fillText(positionSymbolText(t, fp), px, py);
+
+  // Letter color per TI 6191.409 Table B-1 (p. B-2) and the tier in the comment above: highlight
+  // cyan, handoff attention blinking white, owned white, otherwise the unowned data block green
+  // (CRC: after a handoff the symbol "converts to green"). It used to be light gray for every track.
+  const inbound = window.Handoff && (window.Handoff.isInboundHandoff(t, fp) || window.Handoff.justTransferred(t, fp));
+  let letterColor = COLORS.DataBlock, letterBright;
+  if (t._marked) letterColor = COLORS.Selected;
+  else if (t._owned || inbound) letterColor = COLORS.Owned;
+  if (t._owned || inbound) letterBright = prefSet.Brightness.PositionSymbols;
+  else letterBright = dataBlockMode(t, fp) === "FDB" ? prefSet.Brightness.OtherFDBs : prefSet.Brightness.LimitedDataBlocks;
+  if (inbound && window.Handoff.flashPhaseDim()) letterBright *= 0.5;   // blink, as the data block does
+  const sym = positionSymbolText(t, fp);
+  const ly = py + letterInkDrop(ctx.font);
+  ctx.strokeStyle = "#000";
+  ctx.lineWidth = 0.75;
+  ctx.lineJoin = "round";
+  ctx.strokeText(sym, px, ly);
+  ctx.fillStyle = adjusted(letterColor, letterBright);
+  ctx.fillText(sym, px, ly);
 }
 
 // ── Phase 9: J-Ring + MinSep + STCA ─────────────────────────────────────────
@@ -2249,8 +2463,8 @@ function drawCones() {
     // FAA tracks, so ATPA is shown for all in-trail traffic (matches the server computing it for all).
     if (window.STARSV2 && t._atpaRequired && t._atpaBearing != null) {
       const st = t._atpaStatus;
-      if (st === 3)      drawCone(t, t._atpaBearing, t._atpaRequired, "rgba(255,80,80,.95)", true);   // Alert
-      else if (st === 2) drawCone(t, t._atpaBearing, t._atpaRequired, "rgba(255,215,80,.95)", true);  // Caution
+      if (st === 3)      drawCone(t, t._atpaBearing, t._atpaRequired, "rgba(255,55,0,.95)", true);    // Alert, Table B-1 orange
+      else if (st === 2) drawCone(t, t._atpaBearing, t._atpaRequired, "rgba(255,255,0,.95)", true);   // Caution, Table B-1 yellow
       else if (st === 1 && showMonitor) drawCone(t, t._atpaBearing, t._atpaRequired, tpaCol, true);   // Monitor
     }
   }
@@ -2297,6 +2511,32 @@ function drawFindMarker() {
   ctx.restore();
 }
 
+// Emergency airport (§7.1-7.2) and hospital (§7.5) markers from emergency.js: a blinking square,
+// solid for an airport, in the blinking data block color; a hospital's open square carries its
+// name in the list font at FDB brightness. They last the adapted time (ours 30 s / 60 s) or to CLR.
+function drawEmergencyMarkers() {
+  const ms = window.StarsEmergency?.liveMarkers();
+  if (!ms || !ms.length) return;
+  const on = Math.floor(Date.now() / 500) % 2 === 0;
+  if (!on) return;
+  const sz = Math.max(8, Math.round((prefSet.CharSize.DataBlock ?? 14) * 0.7));
+  ctx.save();
+  ctx.strokeStyle = ctx.fillStyle = adjusted(COLORS.DataBlock, prefSet.Brightness.FullDataBlocks ?? 100);
+  ctx.lineWidth = 1.5;
+  for (const m of ms) {
+    const p = geoToScreen({ Latitude: m.lat, Longitude: m.lon });
+    if (!p) continue;
+    if (m.solid) ctx.fillRect(p.x - sz / 2, p.y - sz / 2, sz, sz);
+    else {
+      ctx.strokeRect(p.x - sz / 2, p.y - sz / 2, sz, sz);
+      ctx.font = `${prefSet.CharSize.Lists ?? 12}px FixedDemiBold, ui-monospace, monospace`;
+      ctx.textAlign = "left";
+      ctx.fillText(m.label, p.x + sz, p.y + 4);
+    }
+  }
+  ctx.restore();
+}
+
 function drawRBLs() {
   const lines = window.starsState?.rangeBearingLines;
   if (!lines || !lines.length) return;
@@ -2323,6 +2563,7 @@ function drawRBLs() {
 const stcaPairs = new Set();   // "guid1|guid2"
 function scanSTCA() {
   stcaPairs.clear();
+  const raw = [];
   const owned = [];
   for (const t of tracks.values()) {
     if (!t.Location || t.IsOnGround) continue;
@@ -2340,15 +2581,11 @@ function scanSTCA() {
       // separation. A passing/diverging pair must NOT alert.
       if (dnm < STCA.lateralNM && Math.abs(altA - altB) < STCA.verticalFt && stcaClosing(a, b)) {
         stcaPairs.add(a.Guid + "|" + b.Guid);
-        a._stca = true; b._stca = true;
+        raw.push([a.Guid, b.Guid, "CA"]);
       }
     }
   }
-  // Clear flag (and ack state) on tracks no longer in any conflict pair.
-  for (const t of tracks.values()) {
-    if (stcaPairs.size && [...stcaPairs].some(k => k.includes(t.Guid))) continue;
-    t._stca = false; t._caAcked = false;
-  }
+  applyCaPairs(raw);
 }
 
 // Non-increasing horizontal separation test: closing or constant ⇒ r·vrel ≤ 0,
@@ -2370,10 +2607,13 @@ function stcaClosing(a, b) {
 // tone) and turns the CA text solid. Acks both tracks in every pair it's in.
 window.starsAckCA = (track) => {
   if (!track || !track._stca) return false;
-  for (const key of stcaPairs) {
-    const [g1, g2] = key.split("|");
-    if (g1 !== track.Guid && g2 !== track.Guid) continue;
-    const t1 = tracks.get(g1), t2 = tracks.get(g2);
+  // window.caPairs holds the shown pairs from the server engine and from scanSTCA alike. Reading
+  // only scanSTCA's stcaPairs meant a click on a server CA acknowledged nothing.
+  const me = String(track.Guid);
+  track._caAcked = true;
+  for (const [g1, g2] of (window.caPairs || [])) {
+    if (String(g1) !== me && String(g2) !== me) continue;
+    const t1 = tracks.get(g1) ?? tracks.get(String(g1)), t2 = tracks.get(g2) ?? tracks.get(String(g2));
     if (t1) t1._caAcked = true;
     if (t2) t2._caAcked = true;
   }
@@ -2431,21 +2671,19 @@ function radarSweep() {
         }
       }
 
-      // Shift history array down (C# lines 5291-5302)
-      const lastHistory = prefSet.HistoryNum - 1;
-      if (t.History[lastHistory] != null) {
-        t.History[lastHistory] = null; // Dispose equivalent
-      }
-      for (let i = lastHistory; i > 0; i--) {
-        t.History[i] = t.History[i - 1];
-        if (t.History[i] == null) continue;
-        // Update color based on new position in array
-        if (i >= COLORS.HistoryColors?.length || !COLORS.HistoryColors) {
-          t.History[i].ForeColor = COLORS.HistoryColors?.[COLORS.HistoryColors.length - 1] || COLORS.Return;
-        } else {
-          t.History[i].ForeColor = COLORS.HistoryColors[i];
+      // A hidden tab throttles this timer, so sweeps can be missed (stars/history.js): add the
+      // dots they would have dropped, from the fixes that arrived meanwhile, before this one's.
+      if (window.StarsHistory && t._fixes?.length) {
+        for (const T of window.StarsHistory.missedSweeps(t._lastHistoryTime, now, prefSet.HistoryRate * 1000, prefSet.HistoryNum)) {
+          const geo = window.StarsHistory.posAt(t._fixes, T);
+          if (!geo) continue;
+          shiftHistory(t);
+          t.History[0] = { GeoLocation: geo, ForeColor: COLORS.HistoryColors?.[0] || COLORS.Return,
+            Fading: HistoryFade, FadeTime: FadeTime, Intensity: 1, _createdAt: T };
         }
       }
+
+      shiftHistory(t);
 
       // Move current TargetReturn to History[0] (C# line 5310)
       // Set Fading based on HistoryFade (controls whether history dots fade)
@@ -2482,6 +2720,24 @@ function radarSweep() {
 
       // Update LastHistoryTimes (C# line 5322)
       t._lastHistoryTime = now;
+    }
+  }
+}
+
+// Shift history array down one slot (C# lines 5291-5302).
+function shiftHistory(t) {
+  const lastHistory = prefSet.HistoryNum - 1;
+  if (t.History[lastHistory] != null) {
+    t.History[lastHistory] = null; // Dispose equivalent
+  }
+  for (let i = lastHistory; i > 0; i--) {
+    t.History[i] = t.History[i - 1];
+    if (t.History[i] == null) continue;
+    // Update color based on new position in array
+    if (i >= COLORS.HistoryColors?.length || !COLORS.HistoryColors) {
+      t.History[i].ForeColor = COLORS.HistoryColors?.[COLORS.HistoryColors.length - 1] || COLORS.Return;
+    } else {
+      t.History[i].ForeColor = COLORS.HistoryColors[i];
     }
   }
 }
@@ -2840,15 +3096,24 @@ function drawTracks() {
   autoOffsetPass(suppressed);
 
   // ── Draw pass — cs:6184-6342 ────────────────────────────────────────────
+  // Drawn in LAYERS across all tracks, not track by track: history trails, then
+  // PTLs, then target symbols, then data blocks on top. Per-track order let the
+  // next track's history trail (or target symbol) paint over an earlier track's
+  // data block; blocks go last so their text is never covered.
+  const layered = [];
   for (const t of tracks.values()) {
     if (!t.Location) continue;                       // no position fix yet
     if (suppressed.has(t.Guid)) continue;            // sibling of another GUID (port-only)
     if (t.IsOnGround) continue;                      // Radar.cs Scan skips ground
-    // cs:5588 — LastMessageTime > CurrentTime - LostTargetSeconds gate.
-    if (now - (t.lastUpdate ?? t.lastPosUpdate ?? 0) > LOST_TARGET_MS) continue;
+    // cs:5588 — LastMessageTime > CurrentTime - LostTargetSeconds gate (coast phase 2: the track
+    // leaves the display and, if owned, goes to the Coast/Suspend list in ssa.js). TI 6191.409
+    // Table 2-23: a track in a Special Condition keeps its last position symbol and data block
+    // until it reports again or the condition is acknowledged (slewed). DGScope drops it.
+    if (now - (t.lastUpdate ?? t.lastPosUpdate ?? 0) > LOST_TARGET_MS && !heldBySpecialCondition(t)) continue;
     // mergedFp — see PORT-ONLY block above. DGScope reads fp fields off the
     // single Aircraft instance; we merge across sibling GUIDs.
     const fp = mergedFp(t.Guid);
+    if (!prefSet.ShowNoBeaconTargets && isNoBeaconTarget(t, fp)) continue;
     // PrefSet AltitudeFilterAssociated{Min,Max} / UnAssociated{Min,Max}
     // gate — RadarWindow.cs InFilter (called from cs:5595). DGScope's
     // InFilter also checks SelectedBeaconCodes / overrides; we apply the
@@ -2862,8 +3127,11 @@ function drawTracks() {
     // cs:5958 — these keep the block regardless of the bracket.
     const _me = (window.ownTcp && window.ownTcp() || "").trim().toUpperCase();
     const isFdb = dataBlockMode(t, fp) === "FDB";
-    const showBlock = inFilter || isFdb || t._owned || t._quickLook || t.ShowCallsignWithNoSquawk
-      || (!!_me && (fp?.PendingHandoff || "").trim().toUpperCase() === _me);
+    const showBlock = (inFilter || isFdb || t._owned || t._quickLook || t.ShowCallsignWithNoSquawk
+      || (!!_me && (fp?.PendingHandoff || "").trim().toUpperCase() === _me))
+      // cs:6657 — a block is drawn only if FDB || Associated || !PrimaryOnly. A primary
+      // return has no code, no Mode C and no callsign, so F1 has nothing to show for it.
+      && (isFdb || (!!fp && Object.keys(fp).length > 0) || !isPrimaryOnly(t));
     // displayPos = SweptLocation equivalent — extrapolated to "now" so the
     // target paints between feed updates. Off-screen cull (cs has no
     // equivalent — canvas is the screen, DGScope's OpenGL viewport culls).
@@ -2874,11 +3142,13 @@ function drawTracks() {
     // Record history every frame (not just every 1s background ticker) so turns
     // are captured at high fidelity using actual measured positions
     tickHistory(t, posNow);
-    if (inFilter || isFdb) drawHistory(t);   // cs:6424 — history follows the filter too
-    drawPTL(t, posNow);
-    drawPosition(t, posNow);
-    if (showBlock) drawDataBlockAndLeader(t, fp, posNow);
+    layered.push({ t, fp, posNow, showBlock, showHistory: inFilter || isFdb });  // cs:6424 — history follows the filter too
   }
+  for (const d of layered) if (d.showHistory) drawHistory(d.t);
+  for (const d of layered) drawPTL(d.t, d.posNow);
+  for (const d of layered) drawPosition(d.t, d.posNow);
+  for (const d of layered) if (d.showBlock) drawDataBlockAndLeader(d.t, d.fp, d.posNow);
+  ctx.textBaseline = "top";   // the state later passes saw when a data block drew last
 }
 
 // ── Main render loop ────────────────────────────────────────────────────────
@@ -2895,6 +3165,9 @@ function frame() {
   drawCones();
   drawRBLs();
   drawFindMarker();
+  drawEmergencyMarkers();
+  // Restriction areas (F12 AR, TI 6191.409 §6.6): map-like graphics under the tracks.
+  if (window.StarsRestrict) { try { window.StarsRestrict.draw(ctx); } catch (e) {} }
   drawTracks();
   drawMinSep();
   // v2 profile-manager overlay (existing + in-progress CA/MSAW/ATPA volumes). No-op on /stars.
@@ -2928,7 +3201,6 @@ setInterval(() => {
 // vs a context-menu / STARS-command attempt.
 let panning = false;
 let lastPan = null;
-let panButton = -1;
 const PAN_THRESHOLD = 3;
 let downAt = null;
 cv.addEventListener("mousedown", (e) => {
@@ -2947,7 +3219,6 @@ cv.addEventListener("mousedown", (e) => {
   }
   if (e.button === 1 || e.button === 2) {
     panning = true;
-    panButton = e.button;
     lastPan = { x: e.clientX, y: e.clientY };
     downAt  = { x: e.clientX, y: e.clientY };
     e.preventDefault();
@@ -2963,9 +3234,18 @@ cv.addEventListener("mousemove", (e) => {
   ctr.Latitude  += ( dy_px * view.scale) / 60;
   ctr.Longitude -= ( dx_px * view.scale) / (60 * latFactor);
 });
+// A right-button click that did not drag is a right-button slew: FLT DATA + slew toggles a
+// track's Secondary data block, and with nothing pending it removes one (TI 6191.409 Rev 30
+// §6.13.29-30). Runs before the window handler below clears downAt.
+cv.addEventListener("mouseup", (e) => {
+  if (e.button !== 2 || !downAt) return;
+  if (Math.hypot(e.clientX - downAt.x, e.clientY - downAt.y) > PAN_THRESHOLD) return;
+  const hit = pickAircraft(e.clientX, e.clientY);
+  if (hit) window.previewRightClick?.(hit);
+});
 window.addEventListener("mouseup", () => {
   if (panning) _afterPrefChange();   // persist the new screen center once the drag ends
-  panning = false; panButton = -1; downAt = null;
+  panning = false; downAt = null;
 });
 
 // Mouse-position helpers used by MCA commands (F D *, F P, F S, *T).
@@ -3014,7 +3294,7 @@ cv.addEventListener("wheel", (e) => {
   // RadarWindow.cs cycles Range via DCB buttons; mouse-wheel here is a web-only
   // convenience (G7). Doubles/halves rounded to nearest integer NM.
   const step = e.deltaY < 0 ? 0.85 : 1.18;
-  prefSet.Range = Math.max(1, Math.min(400, Math.round(prefSet.Range * step)));
+  prefSet.Range = Math.max(1, Math.min(512, Math.round(prefSet.Range * step)));   // RANGE tops out at 512 (Rev 30)
   recomputeScale();
   _afterPrefChange();
 }, { passive: false });
@@ -3197,6 +3477,8 @@ function mountDcb() {
   dcb.on("numAdjust", (id, dir) => handleNumAdjust(id, dir));
   dcb.on("rangeAdjust", (id, dir) => handleNumAdjust(id, dir));
   dcb.on("briteAdjust", (which, d) => handleBriteAdjust(which, d));
+  // CLEAR during an adjustment put the old value back (dcb.js escape): redo what an adjust does.
+  dcb.on("adjustRestored", (kind) => { if (kind === "range") recomputeScale(); _afterPrefChange(); });
   dcb.on("cszAdjust", (which, d) => handleCszAdjust(which, d));
   dcb.on("mapToggle", (idx) => handleMapToggle(idx));
   dcb.on("placeMode", (btnId) => {
@@ -3249,7 +3531,25 @@ function handleWxToggle(n) {
   _afterPrefChange();
 }
 
+// Keyboard WX command (preview.js cmdWeather, TI 6191.409 §4.6): set every level at once, through
+// handleWxToggle so the DCB buttons, prefSet.Nexrad and the overlay's lazy start stay in one place.
+window.setWxLevels = (levels) => {
+  for (let i = 0; i < 6; i++) if (!!levels[i] !== !!starsState.wxLevels[i]) handleWxToggle(i + 1);
+};
 window.afterPrefChange = () => _afterPrefChange();   // preview.js .center / .rings persist through this
+// MULTI FUNC K (TI 6191.409 §4.1.10): redraw this display with its default display characteristics.
+// The defaults are this scope's cold-start values; the screen center, range ring location and maps
+// stay as the facility's vNAS adaptation set them at load.
+window.starsResetDefaults = () => {
+  const keep = new Set(["ScreenCenterPoint", "RangeRingLocation", "DisplayedMaps"]);
+  for (const k of Object.keys(PREFSET_DEFAULTS)) {
+    if (keep.has(k)) continue;
+    prefSet[k] = JSON.parse(JSON.stringify(PREFSET_DEFAULTS[k]));
+  }
+  recomputeScale();
+  if (dcb) dcb.render();
+  _afterPrefChange();
+};
 function _afterPrefChange() {
   if (window.pushUrlState) window.pushUrlState();
   savePrefsToLocalStorage();
@@ -3320,6 +3620,8 @@ function savePrefsToLocalStorage() {
       PTLLength: prefSet.PTLLength,
       PTLOwn: prefSet.PTLOwn,
       PTLAll: prefSet.PTLAll,
+      PdbGroundSpeed: prefSet.PdbGroundSpeed,
+      ShowNoBeaconTargets: prefSet.ShowNoBeaconTargets,
       DCBLocation: prefSet.DCBLocation,
       OwnedDataBlockPosition: prefSet.OwnedDataBlockPosition,
       UnownedDataBlockPosition: prefSet.UnownedDataBlockPosition,
@@ -3329,6 +3631,7 @@ function savePrefsToLocalStorage() {
       AltitudeFilterUnAssociatedMin: prefSet.AltitudeFilterUnAssociatedMin,
       AltitudeFilterUnAssociatedMax: prefSet.AltitudeFilterUnAssociatedMax,
       LdbBeaconCodesInhibited: prefSet.LdbBeaconCodesInhibited,
+      AdsbIndicatorsInhibited: prefSet.AdsbIndicatorsInhibited,
       Brightness: { ...prefSet.Brightness },
       CharSize: { ...prefSet.CharSize },
       // NOT persisted: ScreenCenterPoint, RangeRingLocation — these are
@@ -3404,7 +3707,7 @@ function handleNumAdjust(id, dir) {
       break;
     case "LDR_LEN":
       // RadarWindow.cs:4178-4199 dcbLdrLenButton — ±1 step, clamp 0..8.
-      prefSet.LeaderLength = clamp(prefSet.LeaderLength + dir, 0, 8);
+      prefSet.LeaderLength = clamp(prefSet.LeaderLength + dir, 0, 7);   // eight lengths, 0-7 (409 §4.14.3)
       break;
     case "LDR_DIR": {
       // RadarWindow.cs:3694-3722 (DcbLdrDirButton_Down) + 3725-3753 (_Up).
@@ -3441,6 +3744,12 @@ function handleNumAdjust(id, dir) {
       // RadarWindow.cs:3854-3857 — toggling PTL ALL clears PTL OWN.
       prefSet.PTLAll = !prefSet.PTLAll;
       if (prefSet.PTLAll) prefSet.PTLOwn = false;
+      break;
+    case "PDB_SPD":
+      prefSet.PdbGroundSpeed = !prefSet.PdbGroundSpeed;
+      break;
+    case "NO_BCN":
+      prefSet.ShowNoBeaconTargets = !prefSet.ShowNoBeaconTargets;
       break;
     case "RR_CNTR":
       prefSet.RangeRingsCentered = !prefSet.RangeRingsCentered;
@@ -3670,6 +3979,8 @@ function pickAircraft(px, py) {
   let best = null, bestD = Infinity;
   for (const t of tracks.values()) {
     if (!t.Location) continue;
+    // A hidden no-beacon target must not take a click meant for a visible one.
+    if (!prefSet.ShowNoBeaconTargets && isNoBeaconTarget(t, mergedFp(t.Guid))) continue;
     const p = geoToScreen(displayPos(t));
     const d = Math.hypot(p.x - px, p.y - py);
     if (d < bestD && d < 12) { best = t; bestD = d; }
@@ -3724,7 +4035,7 @@ function applyUrlState() {
   const n = (k) => { const v = q.get(k); return v != null ? +v : null; };
   if (n("r")  != null) prefSet.Range = n("r");
   if (n("rr") != null) prefSet.RangeRingSpacing = n("rr");
-  if (n("ll") != null) prefSet.LeaderLength = n("ll");
+  if (n("ll") != null) prefSet.LeaderLength = Math.max(0, Math.min(7, n("ll")));
   if (n("ptl") != null) prefSet.PTLLength = n("ptl");
   const maps = q.get("maps");
   if (maps != null) _urlMapIds = maps === "" ? [] : maps.split(",").map(Number).filter(Number.isFinite);

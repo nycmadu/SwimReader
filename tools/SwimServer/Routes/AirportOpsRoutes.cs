@@ -42,7 +42,9 @@ static class AirportOpsRoutes
             var dir = Path.Combine(ctx.WebRootPath, "airport");
             var html = await File.ReadAllTextAsync(Path.Combine(dir, "index.html"));
             long ver = 0;
+            // shared/ too: the board loads shared/datis-parse.js.
             foreach (var f in Directory.EnumerateFiles(dir)
+                         .Concat(Directory.EnumerateFiles(Path.Combine(ctx.WebRootPath, "shared")))
                          .Where(f => f.EndsWith(".js") || f.EndsWith(".css")))
                 ver = Math.Max(ver, File.GetLastWriteTimeUtc(f).Ticks);
             c.Response.Headers.CacheControl = "no-cache";
@@ -75,6 +77,12 @@ static class AirportOpsRoutes
 
             List<RunwayDef> rwys = nasr?.Runways.TryGetValue(lid, out var r) == true ? r : new();
             double? elevFt = info?.ElevFt ?? (wx?.ElevM is double em ? em * 3.280839895 : null);
+
+            // APDS runway visual range, keyed the way NASR writes an end ("4", "04L" → "4L").
+            var rvrNow = DateTime.UtcNow;
+            var rvr = ctx.Rvr.ForAirport(icao, rvrNow);
+            if (rvr.Count == 0 && info?.Lid is { } l2) rvr = ctx.Rvr.ForAirport(l2, rvrNow);
+            var rvrByEnd = rvr.ToDictionary(x => x.Id, StringComparer.OrdinalIgnoreCase);
 
             return Results.Json(new
             {
@@ -127,6 +135,16 @@ static class AirportOpsRoutes
                 // panel reads as a fault, and the real answer is that the airport is not
                 // in the alert subscription -- which is true of all but one of them.
                 itws = BuildItws(ctx, lid),
+                // Every RVR runway the field reports, matched or not, so a runway NASR names
+                // differently is still shown rather than silently dropped. `link` is the FAA's
+                // own state for this field's RVR feed (null = never reported).
+                rvr = new
+                {
+                    link = ctx.StddsStatus.SiteState("APDS", icao, rvrNow),
+                    runways = rvr.Select(x => ApdsRvr.ToJson(x, rvrNow)),
+                },
+                // D-ATIS (TDES), split into parts in the browser by shared/datis-parse.js.
+                datis = ctx.Datis.ForAirport(icao).Select(x => DatisStore.ToJson(x.Latest, x.History, rvrNow)),
                 runways = rwys.Select(rw => new
                 {
                     id = rw.Id,
@@ -150,6 +168,8 @@ static class AirportOpsRoutes
                         displacedThrFt = e.DisplacedThrFt,
                         // Positive head = landing into wind; cross is signed (+ from the right).
                         components = Components(e.TrueAlign, wx?.WindDir, wx?.WindKt, wx?.GustKt),
+                        rvr = ApdsRvr.RunwayKey(e.Id) is { } rk && rvrByEnd.TryGetValue(rk, out var rv)
+                            ? ApdsRvr.ToJson(rv, rvrNow) : null,
                     }),
                 }),
                 // Oldest first, so a chart or a row of "preceding wind" arrows reads left to right.
@@ -203,7 +223,7 @@ static class AirportOpsRoutes
         };
     }
 
-    static AirportInfo? Lookup(NasrData? n, string id)
+    internal static AirportInfo? Lookup(NasrData? n, string id)
     {
         if (n is null) return null;
         if (n.AirportInfoIcao.TryGetValue(id, out var byIcao)) return byIcao;

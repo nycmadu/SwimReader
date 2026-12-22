@@ -114,7 +114,11 @@ function feedRow(f, opts) {
         + (settling(f) ? ' Only ' + f.floorSamples + ' of 30 windows so far — not long enough'
             + ' to have seen a trough, so do not read this as pinned yet.' : '') + '">'
         + n1(f.lagFloorSec, 's') + (settling(f) ? '?' : '') + '</span>'
-        + '<span class="nm c-busy' + ((f.busyPct || 0) < 25 ? ' dim' : '') + '">'
+        + '<span class="nm c-busy' + ((f.busyPct || 0) < 25 ? ' dim' : '') + '"'
+        + (f.gates ? ' title="Busiest process gate. Per gate: '
+            + f.gates.map(g => g.name + ' ' + g.busyPct + '%').join(', ')
+            + (f.prepPct != null ? '. Parsing outside the gates: ' + f.prepPct + '% of each receiver' : '')
+            + '."' : '') + '>'
         + (f.busyPct == null ? '--' : f.busyPct + '%') + '</span>'
         + '<span class="nm c-wait' + ((f.waitPct || 0) < 25 ? ' dim' : '') + '"'
         + ' title="Share of a receiver thread spent BLOCKED on this feed\'s process gate, measured'
@@ -143,7 +147,9 @@ function renderThroughputDetail() {
     // our "STDDS" row is a SHARE of the queue rather than the queue's rate.
     if (_stdds && _stdds.reachable !== false && Array.isArray(_stdds.services)) {
         const tot = _stdds.services.find(x => x.feed === 'TOTAL');
-        out.push('<span class="feed-sub">dgscope / stars service &mdash; same STDDS queue, port 5000</span>');
+        const ownQueue = !!(_feed && _feed.stddsOwnQueue);
+        out.push('<span class="feed-sub">dgscope / stars service &mdash; '
+            + (ownQueue ? 'its own STDDS queue' : 'same STDDS queue') + ', port 5000</span>');
         for (const sv of _stdds.services) {
             if (sv.feed === 'TOTAL') continue;
             // flows is reported once for the whole service, not per sub-service, so fold it in
@@ -151,7 +157,10 @@ function renderThroughputDetail() {
             out.push(feedRow(Object.assign({ flows: _stdds.flows }, sv),
                 { noState: true, title: 'STDDS sub-service on the neighboring process' }));
         }
-        if (tot) {
+        if (tot && ownQueue) {
+            out.push('<div class="feed-note">Each service has <b>its own STDDS queue</b> '
+                + '(SWIMSERVER_STDDS_QUEUE), so both rows above are the whole feed, not shares of one.</div>');
+        } else if (tot) {
             const here = feeds.find(f => f.feed === 'STDDS');
             const mine = here ? (here.msgsPerSec || 0) : 0;
             const theirs = tot.msgsPerSec || 0;
@@ -493,21 +502,6 @@ async function refreshAsdex() {
 
 }
 
-async function refreshTais() {
-    try {
-        const tr = await fetch('/api/tais');
-        if (tr.ok) {
-            const facilities = await tr.json();
-            const totalTracks = facilities.reduce((s, f) => s + f.trackCount, 0);
-            // No TAIS card on this page today — guard it, or this throws and takes the
-            // rest of the block with it (every other write here is guarded for the same reason).
-            const taisEl = document.getElementById('taisCount');
-            if (taisEl) taisEl.textContent = `${facilities.length} facilities  ${totalTracks} tracks`;
-        }
-    } catch {}
-
-}
-
 async function refreshTdls() {
     try {
         const dr = await fetch('/api/tdls');
@@ -531,49 +525,9 @@ async function refreshTfms() {
                 : `TFMS: <b>--</b>`;
             const fidoEl = document.getElementById('tfmCount');
             if (fidoEl) fidoEl.textContent =
-                `${(ts.flightCount || 0).toLocaleString()} flights  ${(ts.tmiCount || 0)} TMIs`;
-        }
-    } catch {}
-
-}
-
-async function refreshEdct() {
-    try {
-        const er = await fetch('/api/edct');
-        if (er.ok) {
-            const ed = await er.json();
-            const el = document.getElementById('edctCount');
-            if (el) el.textContent = (ed.count || 0) + ' EDCTs';
-        }
-    } catch {}
-
-}
-
-async function refreshTfdm() {
-    try {
-        const fr = await fetch('/api/tfdm');
-        if (fr.ok) {
-            const airports = await fr.json();
-            const total = airports.reduce((a, x) => a + (x.count || 0), 0);
-            const el = document.getElementById('tfdmCount');
-            if (el) el.textContent = `${airports.length} airports  ${total.toLocaleString()} flights`;
-        }
-    } catch {}
-
-}
-
-async function refreshTbfm() {
-    // TBFM counts airplanes, not schedules: a flight is metered once in every center it
-    // crosses, so the record count runs 2x the flight count (see TbfmDashboard.cs).
-    try {
-        const br = await fetch('/api/tbfm/stats');
-        if (br.ok) {
-            const bt = await br.json();
-            const el = document.getElementById('tbfmCount');
-            if (el) el.textContent = bt.configured
-                ? `${bt.live}/${bt.centers} centers  ${(bt.flights || 0).toLocaleString()} metered`
-                  + (bt.delayMin ? `  ${bt.delayMin} min held` : '')
-                : 'not configured';
+                `${(ts.flightCount || 0).toLocaleString()} flights`;
+            const flowEl = document.getElementById('flowCount');
+            if (flowEl) flowEl.textContent = `${(ts.tmiCount || 0).toLocaleString()} TMIs`;
         }
     } catch {}
 
@@ -603,8 +557,7 @@ async function refreshStats() {
         // The timer is a release valve: one request that never answers can't wedge polling for good.
         await Promise.race([
             Promise.all([refreshSystem(), refreshCore(), refreshStdds(), refreshHistory(), refreshAsdex(),
-                refreshTais(), refreshTdls(), refreshTfms(), refreshEdct(), refreshTfdm(), refreshTbfm(),
-                refreshItws()]),
+                refreshTdls(), refreshTfms(), refreshItws()]),
             new Promise(r => setTimeout(r, 15000)),
         ]);
     } finally { _statsBusy = false; }
@@ -631,12 +584,43 @@ async function refreshVersion() {
     } catch {}
 }
 
+// "updated ..." on each card: when that page's files last changed (git commit time, from
+// /api/pages/updated). Keys come from each card's data-src. Refreshed with the build footer.
+function fmtAgo(iso) {
+    const d = new Date(iso);
+    if (isNaN(d)) return '';
+    const mins = Math.max(0, Math.round((Date.now() - d.getTime()) / 60000));
+    const rel = mins < 60 ? `${mins}m ago` : mins < 1440 ? `${Math.round(mins / 60)}h ago`
+        : `${Math.round(mins / 1440)}d ago`;
+    const day = d.toLocaleDateString(undefined, { month: 'short', day: 'numeric' });
+    return { text: `updated ${rel}`, title: `Page last changed ${day} ${d.toLocaleTimeString()}` };
+}
+async function refreshUpdated() {
+    const cards = [...document.querySelectorAll('.card[data-src]')];
+    if (!cards.length) return;
+    const keys = [...new Set(cards.map(c => c.dataset.src))];
+    try {
+        const r = await fetch('/api/pages/updated?keys=' + encodeURIComponent(keys.join(',')));
+        if (!r.ok) return;
+        const map = await r.json();
+        for (const c of cards) {
+            const el = c.querySelector('.updated');
+            const f = map[c.dataset.src] ? fmtAgo(map[c.dataset.src]) : null;
+            if (!el || !f) continue;
+            el.textContent = f.text;
+            el.title = f.title;
+        }
+    } catch {}
+}
+
 refreshStats();
 refreshVersion();
-setInterval(refreshVersion, 60000);
-let _pollTimer = setInterval(refreshStats, 10000);
+refreshUpdated();
+setInterval(refreshUpdated, 10 * 60 * 1000);
+SwimLive.every(refreshVersion, 60000);
+let _pollTimer = SwimLive.every(refreshStats, 10000);
 window.idleOnPause = () => { clearInterval(_pollTimer); };
-window.idleOnResume = () => { refreshStats(); _pollTimer = setInterval(refreshStats, 10000); };
+window.idleOnResume = () => { refreshStats(); _pollTimer = SwimLive.every(refreshStats, 10000); };
 
 // Phone-width quick track: go straight to /track/{callsign}. Without this script the
 // form still works, as /track?q=, which the track page also reads.

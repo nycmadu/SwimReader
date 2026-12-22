@@ -333,3 +333,87 @@ h2.sec {
 
 .sortbar .sortbtn:hover { color: #cccc44; border-color: #555; }
 .sortbar .sortbtn.on { background: #161602; color: #cccc44; border-color: #cccc44; }
+
+/* Holding and landings seen on radar (ArrivalWatch) */
+.arrw { padding: 4px 18px 8px; font-size: 12px; }
+.arrw .k { display: block; font-size: 9px; color: #777; letter-spacing: 1px; }
+.aw-row { display: flex; flex-wrap: wrap; gap: 10px; margin-bottom: 8px; }
+.aw-box { background: #161616; border: 1px solid #2a2a2a; padding: 6px 10px; min-width: 110px; }
+.aw-box b { font-size: 18px; color: #ddd; }
+.aw-box b.warn { color: #ff9944; }
+.aw-bars { display: flex; gap: 3px; align-items: flex-end; height: 44px; }
+.aw-slot { position: relative; width: 22px; height: 100%; display: flex; flex-direction: column; justify-content: flex-end; text-align: center; font-size: 9px; color: #999; }
+.aw-slot i { display: block; background: #4a7; min-height: 1px; }
+.aw-slot.part i { background: #354; }
+.aw-slot span { position: absolute; top: 0; left: 0; right: 0; }
+.aw-slot em { font-style: normal; color: #555; }
+.aw-band { margin-right: 8px; white-space: nowrap; }
+.aw-band .k { display: inline; }
+.aw-t { margin: 4px 0; }
+.aw-past { margin-top: 6px; color: #aaa; }
+.aw-past .k { display: inline; margin-right: 6px; }
+
+/* ── PGUI look (TBFM System Reference Manual 6480.10, fig. 3) ─────────────
+   A black field with orange center lines and ids, green triangle targets and data blocks in a
+   fixed-width face, a white clock top left, and a blue Motif title bar naming the display. */
+.pgui-wm {
+    background: linear-gradient(#2a5bd8, #0b2fb8); color: #fff;
+    font: bold 12px "DejaVu Sans", Helvetica, Arial, sans-serif;
+    text-align: center; padding: 3px 0; letter-spacing: 0; border-top: 1px solid #6f90e8;
+}
+#map.pgui, .pgui.leaflet-container { background: #000; }
+.pgui-ctr {
+    color: #f79210; font: 20px "DejaVu Sans Mono", "Courier New", monospace;
+    white-space: nowrap; transform: translate(-50%, -50%); pointer-events: none;
+}
+.pgui-clock {
+    color: #fff; font: 12px "DejaVu Sans Mono", "Courier New", monospace;
+    background: none; margin: 8px 0 0 14px !important; letter-spacing: 1px;
+}
+.pgui-tgt { background: none; border: none; overflow: visible; }
+.pgui-tgt svg { display: block; }
+.pgui-db {
+    position: absolute; left: 12px; top: -14px; white-space: nowrap;
+    color: #46c046; font: 11px/12px "DejaVu Sans Mono", "Courier New", monospace;
+    pointer-events: none;
+}
+.pgui .leaflet-control-zoom a { background: #000; color: #46c046; border-color: #333; }
+
+/* ── The PGUI page (/tbfm/center/{ctr}), TI 6480.10G ch. 3 ────────────────
+   The Map Window fills the screen; the scratch pad (two entry boxes) and the data line message
+   area sit under it. Display Option Panels and our own lists are Motif windows (tgui.css). */
+html:has(body.pgui-page), body.pgui-page { margin: 0; height: 100%; overflow: hidden; background: #000; }
+.pgui-wrap { position: fixed; inset: 0; display: flex; flex-direction: column; }
+.pgui-wrap #map { flex: 1 1 auto; height: auto; min-height: 0; border: none; }
+.pgui-wrap.sp-top .pgui-sp { order: -1; }
+.pgui-sp {
+    display: flex; align-items: center; gap: 6px; padding: 3px 6px; background: #000;
+    border-top: 1px solid #333; font: 12px "DejaVu Sans Mono", "Courier New", monospace;
+}
+.pgui-sp input {
+    width: 150px; background: #000; color: #46c046; border: 1px solid #555;
+    font: inherit; padding: 1px 4px;
+}
+.pgui-dl, #status.pgui-dl { flex: 1; color: #46c046; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+#status.pgui-dl.bad { color: #ff4040; }
+.pgui-x { font: bold 16px sans-serif; }
+.pgui-x.red { color: #ff2020; }
+.pgui-x.yellow { color: #ffff00; }
+.pgui-scale { color: #fff; font: 11px "DejaVu Sans Mono", "Courier New", monospace; margin: 0 0 8px 14px !important; }
+.pgui-scale i { display: block; height: 5px; border: 1px solid #fff; border-top: none; }
+#w-gen { width: 320px; }
+#w-map { width: 360px; }
+#w-conn { width: 320px; }
+.pgui-key .maplegend, .pgui-key { font-weight: normal; color: #000; }
+.pgui-key i { display: inline-block; width: 18px; height: 3px; margin: 0 4px 2px 8px; vertical-align: middle; }
+.pgui-list { width: min(760px, calc(100vw - 16px)); }
+.pgui-tbl { background: #fff; border: 2px inset #e0e0e0; max-height: 55vh; overflow: auto; margin-top: 4px; }
+.mo-win table.rows { width: 100%; border-collapse: collapse; font: 11px "DejaVu Sans Mono", "Courier New", monospace; color: #000; }
+.mo-win table.rows th { background: #c4c4c4; color: #000; position: sticky; top: 0; font: bold 11px Helvetica, Arial, sans-serif; text-align: left; padding: 2px 6px; }
+.mo-win table.rows td { padding: 1px 6px; border-top: 1px solid #ddd; white-space: nowrap; }
+.mo-win table.rows .num { text-align: right; }
+.mo-win table.rows .dim { color: #555; }
+.mo-win table.rows .pos { color: #b05000; }
+.mo-win table.rows .pos.big { color: #c00000; font-weight: bold; }
+.mo-win table.rows a { color: #0000c0; }
+.mo-win table.rows .empty { color: #555; white-space: normal; padding: 6px; }

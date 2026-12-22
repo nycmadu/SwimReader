@@ -1,34 +1,24 @@
-@font-face { font-family: 'ERAM'; src: url('/ERAMv110.ttf') format('truetype'); }
+/* @font-face ERAM is in /shared/eram-style.css */
+/* Font face (Settings > Face; owner's choices 2026-12-21). Default ERAMv300 from vEDST, an outline
+   font that stays crisp. "EDST" is vEDST's EDSTv300, "Mono" the hinted DejaVu the scope used before,
+   "ERAM pixel" the old ERAMv110.ttf (a pixel font on a ~15.7 px grid that smears at 8-14 px). */
+html:not(.eram-pixel-font) { --eram-font: "ERAMv300", "DejaVu Sans Mono", Consolas, Menlo, monospace; }
+html.eram-face-edst { --eram-font: "EDSTv300", "DejaVu Sans Mono", Consolas, Menlo, monospace; }
+html.eram-face-mono { --eram-font: "DejaVu Sans Mono", "Cascadia Mono", Consolas, Menlo, monospace; }
 * { margin: 0; padding: 0; box-sizing: border-box; }
 /* Phones (iOS Safari especially) enlarge small text when the page is wider than the screen — the
  * scope is, its toolbar alone is ~820px. That inflates the data-block glyphs but not the portal fence,
  * which is positioned in ch/em beside them, so the fence drifted into the block on mobile. Scope text
  * sizes are deliberate (FONT setting), so opt out of the browser's resizing entirely. */
 html { -webkit-text-size-adjust: 100%; text-size-adjust: 100%; }
-body { background: #000000; color: #cccc44; font-family: 'ERAM', 'Consolas', 'Courier New', monospace; overflow: hidden; height: 100vh; }
+body { background: #000000; color: #cccc44; font-family: var(--eram-font); overflow: hidden; height: 100vh; }
 
 /* ── Layout ── */
 #app { position: relative; height: 100vh; }
-#sidebar-wrapper { display: flex; position: absolute; top: 0; left: 0; bottom: 0; z-index: 500; }
-#sidebar { width: 290px; min-width: 290px; background: #111; border-right: 1px solid #333; display: flex; flex-direction: column; overflow-y: auto; overflow-x: hidden; transition: margin-left 0.2s ease; scrollbar-width: thin; scrollbar-color: #333 #1a1a1a; cursor: default; }
-#sidebar::-webkit-scrollbar { width: 6px; }
-#sidebar::-webkit-scrollbar-track { background: #1a1a1a; }
-#sidebar::-webkit-scrollbar-thumb { background: #333; border-radius: 3px; }
-#sidebar::-webkit-scrollbar-thumb:hover { background: #444; }
-#sidebar.collapsed { margin-left: -290px; }
-#sidebar-toggle {
-    width: 20px; background: #1a1a1a; border: none; border-right: 1px solid #333;
-    color: #666; cursor: pointer; display: flex; align-items: center; justify-content: center;
-    font-size: 14px; padding: 0; flex-shrink: 0; z-index: 10;
-    transition: color 0.15s, height 0.2s, border-radius 0.2s, margin-top 0.2s;
-}
-#sidebar-toggle:hover { color: #cccc44; background: #222; }
-#sidebar.collapsed ~ #sidebar-toggle {
-    height: 36px; align-self: flex-start; margin-top: 8px;
-    border-radius: 0 4px 4px 0; border: 1px solid #333; border-left: none;
-    opacity: 0.5;
-}
-#sidebar.collapsed ~ #sidebar-toggle:hover { opacity: 1; }
+/* The settings sidebar is gone (owner 2026-12-21: the toolbar covers most of it, the rest is on
+   the /eram config page). Its form controls stay in the DOM, hidden, because the toolbar and the
+   saved settings still read and write them as state. Ledger docs/fidelity/eram.md. */
+#sidebar-wrapper { display: none !important; }
 #map-container { position: absolute; top: 0; left: 0; right: 0; bottom: 0; }
 #map { width: 100%; height: 100%; }
 
@@ -36,19 +26,6 @@ body { background: #000000; color: #cccc44; font-family: 'ERAM', 'Consolas', 'Co
 #sidebar-header { padding: 10px 12px; border-bottom: 1px solid #333; }
 #sidebar-header h2 { font-size: 13px; color: #aaa; font-weight: normal; letter-spacing: 1px; }
 #connection-status { font-size: 11px; margin-top: 4px; }
-.sidebar-home-link {
-    display: inline-block;
-    margin-bottom: 8px;
-    padding: 3px 8px;
-    background: #1a1a1a;
-    color: #cccc44;
-    border: 1px solid #444;
-    font-family: 'Consolas', monospace;
-    font-size: 11px;
-    text-decoration: none;
-    letter-spacing: 1px;
-}
-.sidebar-home-link:hover { background: #333; border-color: #cccc44; }
 #btn-fullscreen {
     background: #222 !important;
     color: #cccc44 !important;
@@ -211,7 +188,7 @@ input[type="checkbox"]:checked::after {
     display: none; position: fixed; z-index: 10000;
     top: 50%; left: 50%; transform: translate(-50%, -50%);
     background: #1a1a1a; border: 1px solid #cccc44; padding: 16px 20px;
-    font-family: 'ERAM', 'Consolas', monospace; font-size: 11px;
+    font-family: var(--eram-font); font-size: 11px;
     color: #ccc; max-width: 600px; max-height: 80vh; overflow-y: auto; line-height: 1.6;
     scrollbar-width: thin; scrollbar-color: #333 #1a1a1a;
     cursor: var(--eram-cursor) !important;
@@ -285,7 +262,7 @@ input[type="checkbox"]:checked::after {
 /* Reduced Separation: • dot — correlated beacon in reduced separation area (at/below FL230) */
 .ac-sym-reduced-sep {
     position: absolute;
-    font-family: 'ERAM', 'Consolas', monospace;
+    font-family: var(--eram-font);
     font-size: 16px; font-weight: bold; line-height: 1;
     color: #cccc44;
     transform: translate(-50%, -50%);
@@ -331,7 +308,7 @@ input[type="checkbox"]:checked::after {
 /* Coast Track: # hash */
 .ac-sym-coast {
     position: absolute;
-    font-family: 'ERAM', 'Consolas', monospace;
+    font-family: var(--eram-font);
     font-size: 14px; font-weight: bold;
     color: #cccc44;
     transform: translate(-5px, -7px);
@@ -346,7 +323,7 @@ input[type="checkbox"]:checked::after {
 /* ── Data block ── */
 .ac-db {
     position: absolute; white-space: pre; pointer-events: auto; cursor: inherit;
-    font-family: 'ERAM', 'Consolas', monospace;
+    font-family: var(--eram-font);
     font-size: 10px; line-height: 12.5px; letter-spacing: 0.5px;
     padding: 1px 2px; color: #cccc44;
     text-shadow: 0 0 3px rgba(0,0,0,0.9), 1px 1px 2px rgba(0,0,0,0.8);
@@ -369,7 +346,7 @@ body.tmu-mode .ac-leader { display: none !important; }
 /* ── Range Data Block (RDB) — distance to CRR group ── */
 .ac-rdb {
     position: absolute; white-space: nowrap; pointer-events: none;
-    font-family: 'ERAM', 'Consolas', monospace;
+    font-family: var(--eram-font);
     font-size: 10px; line-height: 12.5px; letter-spacing: 0.5px;
     text-shadow: 0 0 3px rgba(0,0,0,0.9), 1px 1px 2px rgba(0,0,0,0.8);
     color: #FF00FF;
@@ -387,7 +364,7 @@ body.tmu-mode .ac-leader { display: none !important; }
 /* ── Point-out pop-up menu ── */
 #po-menu {
     position: absolute; z-index: 1100;
-    font-family: 'ERAM', 'Consolas', 'Courier New', monospace;
+    font-family: var(--eram-font);
     font-size: 12px; line-height: 16px; letter-spacing: 0.5px;
     user-select: none; background: #000; border: 1px solid #888;
 }
@@ -395,7 +372,7 @@ body.tmu-mode .ac-leader { display: none !important; }
 /* ── Checklist menu ── */
 #checklist-menu {
     position: absolute; z-index: 1100;
-    font-family: 'ERAM', 'Consolas', 'Courier New', monospace;
+    font-family: var(--eram-font);
     font-size: 12px; line-height: 16px; letter-spacing: 0.5px;
     user-select: none; background: #000; border: 1px solid #4A4A4A;
     cursor: var(--eram-cursor) !important;
@@ -443,7 +420,7 @@ body.tmu-mode .ac-leader { display: none !important; }
 /* ── Altimeter Settings Menu ── */
 #altim-menu {
     position: absolute; z-index: 1100;
-    font-family: 'ERAM', 'Consolas', 'Courier New', monospace;
+    font-family: var(--eram-font);
     font-size: 13px; line-height: 18px; letter-spacing: 0.5px;
     user-select: none; background: #000; border: 1px solid #666;
     min-width: 180px;
@@ -532,7 +509,7 @@ body.tmu-mode .ac-leader { display: none !important; }
 /* ── Weather Report Menu ── */
 #wx-menu {
     position: absolute; z-index: 1100;
-    font-family: 'ERAM', 'Consolas', 'Courier New', monospace;
+    font-family: var(--eram-font);
     font-size: 12px; line-height: 16px; letter-spacing: 0.5px;
     user-select: none; background: #000; border: 1px solid #666;
     width: 312px;
@@ -592,7 +569,7 @@ body.tmu-mode .ac-leader { display: none !important; }
 /* ── Beacon Codes Menu ── */
 #beacon-menu {
     position: absolute; z-index: 1100;
-    font-family: 'ERAM', 'Consolas', 'Courier New', monospace;
+    font-family: var(--eram-font);
     font-size: 12px; line-height: 16px; letter-spacing: 0.5px;
     user-select: none; background: #000; border: 1px solid #666;
     width: 100px;
@@ -690,7 +667,7 @@ body.tmu-mode .ac-leader { display: none !important; }
     /* Monospace + pre-wrap so the 4-char STA + space + 4-char TIME + space
        prefix consumes exactly 10 chars on line 1; continuation lines indent
        to that boundary via the negative text-indent / padding-left pair. */
-    font-family: 'ERAM', 'Consolas', 'Courier New', monospace;
+    font-family: var(--eram-font);
     line-height: 14px;
     white-space: pre-wrap;
     word-break: normal;
@@ -719,7 +696,7 @@ body.tmu-mode .ac-leader { display: none !important; }
 /* ── CRR Menu ── */
 #crr-menu {
     position: absolute; z-index: 1100;
-    font-family: 'ERAM', 'Consolas', 'Courier New', monospace;
+    font-family: var(--eram-font);
     font-size: 13px; line-height: 18px; letter-spacing: 0.5px;
     user-select: none; background: #000; border: 1px solid #666;
     min-width: 180px;
@@ -788,7 +765,7 @@ body.tmu-mode .ac-leader { display: none !important; }
 /* ── CRR Group Delete Popup ── */
 #crr-group-delete-popup,
 #crr-aircraft-delete-popup {
-    font-family: 'ERAM', 'Consolas', 'Courier New', monospace;
+    font-family: var(--eram-font);
     font-size: 11px;
     color: #BBBBBB;
     cursor: var(--eram-cursor) !important;
@@ -808,7 +785,7 @@ body.tmu-mode .ac-leader { display: none !important; }
 /* ── Zulu Time View ── */
 #time-view {
     position: absolute; z-index: 1050;
-    font-family: 'ERAM', 'Consolas', 'Courier New', monospace;
+    font-family: var(--eram-font);
     font-size: 18px; letter-spacing: 2px;
     color: #ffffff; background: rgba(0,0,0,0.6);
     padding: 0px 8px 4px 8px; cursor: move; user-select: none;
@@ -824,7 +801,7 @@ body.tmu-mode .ac-leader { display: none !important; }
 /* ── Field menus (altitude, heading, speed, free text) ── */
 .field-menu {
     position: absolute; z-index: 1100;
-    font-family: 'ERAM', 'Consolas', 'Courier New', monospace;
+    font-family: var(--eram-font);
     font-size: 12px; line-height: 16px; letter-spacing: 0.5px;
     user-select: none; background: #000; border: 1px solid #999;
     min-width: 120px;
@@ -903,7 +880,7 @@ body.tmu-mode .ac-leader { display: none !important; }
 #mca {
     position: absolute; z-index: 1000;
     bottom: 30px; right: 30px;
-    font-family: 'ERAM', 'Consolas', 'Courier New', monospace;
+    font-family: var(--eram-font);
     user-select: none;
     cursor: var(--eram-cursor) !important;
 }
@@ -915,21 +892,8 @@ body.tmu-mode .ac-leader { display: none !important; }
 #ra.box-dragging {
     outline: 2px solid #fff; cursor: move;
 }
-#mca-preview {
-    background: #000000; border: 1px solid #888; color: #ffffff;
-    padding: 3px 6px; width: 400px; box-sizing: border-box;
-    font-size: 14px; font-weight: normal; line-height: 18px;
-    white-space: pre; overflow: hidden; text-overflow: ellipsis;
-    min-height: 28px; display: flex; align-items: center;
-}
-#mca-feedback {
-    background: #000000; border: 1px solid #888; border-top: none; color: #ffffff;
-    padding: 3px 6px; width: 400px; box-sizing: border-box;
-    font-size: 14px; font-weight: normal; line-height: 18px;
-    /* Long feedback lines wrap within the fixed-width box so MCA never
-       grows horizontally with message length. Vertical growth is OK. */
-    white-space: pre-wrap; word-break: break-word; min-height: 68px;
-}
+/* Box look (colors, size, lines) is shared with the EDST: .eram-mca-pa / .eram-mca-fb in
+   /shared/eram-style.css. */
 #mca-kb-btn {
     position: absolute; top: 0; right: -28px;
     width: 24px; height: 24px; padding: 0;
@@ -954,8 +918,8 @@ body.tmu-mode .ac-leader { display: none !important; }
     /* Pre-layout fallback only — layoutMcaRa() parks the RA directly on top
        of the MCA so it grows upward and the two can never overlap. */
     bottom: 130px; right: 30px;
-    max-width: calc(100vw - 60px);
-    font-family: 'ERAM', 'Consolas', 'Courier New', monospace;
+    max-width: min(calc(100vw - 60px), calc(50ch + 14px));
+    font-family: var(--eram-font);
     user-select: none;
     cursor: var(--eram-cursor) !important;
 }
@@ -963,23 +927,10 @@ body.tmu-mode .ac-leader { display: none !important; }
 #ra * {
     cursor: var(--eram-cursor) !important;
 }
-#ra-content {
-    background: #000000; border: 1px solid #888; color: #ffffff;
-    padding: 3px 6px;
-    /* FIXED width (not max-content). A content-sized box changed width with every
-       readout, which both left long routes un-wrapped until they hit the cap and made
-       the box bump sideways as it resized. A fixed 56-column width wraps a filed route
-       or remarks and grows only TALLER, so the box never shifts horizontally.
-       layoutMcaRa() keeps it on-screen and off the MCA. */
-    width: 56ch; max-width: 100%;
-    min-height: 100px;
-    font-size: 14px; line-height: 18px; white-space: pre-wrap; word-break: normal;
-    /* Safety net: let space-less strings (e.g. a filed route) wrap instead of
-       overflowing. showFlightInRA() also injects break points at fix separators
-       so the route breaks at fix boundaries rather than mid-fix. */
-    overflow-wrap: break-word;
-    font-weight: normal;
-}
+/* #ra-content look is .eram-ra-body in /shared/eram-style.css (shared with the EDST). Its
+   width is FIXED (.eram-ra, 50 columns), not content-sized, so a long route wraps and the box
+   only grows taller instead of bumping sideways; showFlightInRA() puts break points after fix
+   separators. layoutMcaRa() keeps it on-screen and off the MCA. */
 
 /* ── Master Toolbar System ── */
 #tb-tearoff {
@@ -991,7 +942,7 @@ body.tmu-mode .ac-leader { display: none !important; }
     display: flex; align-items: stretch;
     width: 88px; height: 34px;
     background: #00CD00;
-    cursor: var(--eram-cursor) !important; font-family: 'ERAM', 'Consolas', monospace;
+    cursor: var(--eram-cursor) !important; font-family: var(--eram-font);
     font-size: 10px; line-height: 14px; padding: 0;
 }
 #tb-tearoff-btn .tb-gold-strip {
@@ -1022,13 +973,14 @@ body.tmu-mode .ac-leader { display: none !important; }
     cursor: var(--eram-cursor) !important;
 }
 #master-toolbar-container.tb-visible { display: block; }
-/* When toolbar is visible, push sidebar below it */
-body.tb-active #sidebar-wrapper { top: 70px; }
+/* Toolbar moved to the bottom by its Up/Down arrow (100 2.2.5); the arrow then points up. */
+body.tb-bottom #master-toolbar-container { top: auto; bottom: 0; }
+body.tb-bottom .tb-side-bar .tb-arrow-btn svg { transform: rotate(180deg); }
 
 /* Toolbar panel (master + sub-menus) */
 .tb-panel {
     background: transparent;
-    font-family: 'ERAM', 'Consolas', monospace;
+    font-family: var(--eram-font);
     font-size: 10px; line-height: 1;
 }
 .tb-row {
@@ -1091,12 +1043,6 @@ body.tb-active #sidebar-wrapper { top: 70px; }
     line-height: 10px; margin-top: 1px;
 }
 
-/* Menu indicator triangle */
-.tb-btn .tb-menu-ind {
-    position: absolute; bottom: 1px; right: 2px;
-    color: #6666aa; font-size: 6px; line-height: 6px;
-}
-
 /* Momentary toggle indicator triangle (top right) */
 .tb-btn .tb-momentary-ind {
     position: absolute; top: 1px; right: 1px;
@@ -1150,7 +1096,7 @@ body.tb-active #sidebar-wrapper { top: 70px; }
 .tb-submenu {
     position: absolute; top: 0;
     background: transparent;
-    font-family: 'ERAM', 'Consolas', monospace;
+    font-family: var(--eram-font);
     font-size: 10px; line-height: 1;
     white-space: nowrap;
     z-index: 2;
@@ -1225,3 +1171,129 @@ body.tb-active #sidebar-wrapper { top: 70px; }
     display: flex; flex-direction: column; flex-shrink: 0;
     position: relative; background: #555;
 }
+
+/* TI 6110.100 4.12.1: Non-RVSM indicator, a coral box around the last character of Field B */
+.ac-nonrvsm { outline: 1px solid #f08070; outline-offset: -1px; }
+/* 4.3.5: VRI is drawn at FDB 4th line brightness */
+.ac-vri { opacity: 0.75; }
+/* Table 4-2 / 4.5.2: hold position symbol */
+.ac-sym-hold {
+    position: absolute; left: -0.5ch; top: -0.65em; line-height: 1.3em;
+    color: #cccc44; font-weight: normal; pointer-events: none; z-index: 2;
+}
+.ac-sym-hold.emrg { color: #ff4444; }
+/* 4.2.5: Non-ADS-B indicator */
+.ac-rdb-nonadsb { color: #f08070; }
+
+/* R-side list views (TI 6110.100 ch. 8, 11.2, 12, 13.3-13.5): views.js */
+.ev-view {
+    position: absolute; z-index: 1100; min-width: 170px;
+    font-family: var(--eram-font);
+    font-size: 13px; line-height: 17px; letter-spacing: 0.5px;
+    user-select: none; background: #000; border: 1px solid #666; color: #cccc44;
+}
+.ev-view, .ev-view * { cursor: var(--eram-cursor) !important; }
+.ev-view.box-dragging { outline: 2px solid #fff; }
+.ev-head { display: flex; align-items: center; background: #5a5a5a; color: #fff; height: 18px; }
+.ev-m, .ev-min { width: 16px; text-align: center; border: 1px solid #888; margin: 0 2px; line-height: 14px; }
+.ev-title { flex: 1; text-align: center; padding: 0 4px; white-space: nowrap; }
+.ev-extra { white-space: nowrap; }
+.ev-hbtn { border: 1px solid #888; padding: 0 3px; margin-right: 2px; background: #333; cursor: default; }
+.ev-hbtn-off { color: #666; border-color: #555; }
+.ev-cfr-del { position: absolute; z-index: 5; background: #333; border: 1px solid #ccc; padding: 0 4px; white-space: nowrap; }
+.ev-cfr-more, .ev-cfr-rmk { cursor: default; }
+.ev-body { padding: 2px 4px; max-height: 60vh; overflow-y: auto; }
+.ev-sub { margin-bottom: 2px; }
+.ev-subhead { display: flex; align-items: center; gap: 4px; }
+.ev-bar { display: inline-block; width: 10px; height: 10px; background: #a08a2a; border: 1px solid #c9b04a; }
+.ev-subname { flex: 1; text-align: center; color: #fff; }
+.ev-subhead-plain .ev-subname { text-align: left; }
+.ev-mrp-fix { color: #5fd0e0; }
+.ev-row { display: flex; gap: 8px; white-space: nowrap; }
+.ev-row.ev-lbl { color: #aaa; }
+.ev-aid { min-width: 9ch; }
+.ev-alt { min-width: 7ch; }
+.ev-efc, .ev-time { min-width: 4ch; }
+.ev-dct { min-width: 5ch; text-align: right; }
+.ev-nonrvsm { outline: 1px solid #ff7f50; outline-offset: 0; }
+.ev-dup { display: inline-block; width: 5px; height: 5px; border-radius: 50%; background: #ff3030; margin-right: 2px; vertical-align: middle; }
+.ev-x { min-width: 1ch; color: #fff; }
+.ev-ca .ev-aid { color: #ff4444; }
+.ev-green { color: #3c3; }
+.ev-nonadsb { color: #ff7f50; margin-right: 1px; }
+.ev-box { border: 1px solid currentColor; padding: 0 1px; line-height: 12px; }
+.ev-cfr .c-flid { min-width: 12ch; }
+.ev-cfr .c-typ { min-width: 7ch; }
+.ev-cfr .c-bcn, .ev-cfr .c-fix, .ev-cfr .c-tim { min-width: 5ch; }
+.ev-cfr .c-spd { min-width: 4ch; }
+.ev-cfr .c-alt { min-width: 7ch; }
+.ev-cfr .c-rte { white-space: nowrap; }
+.ev-empty { color: #888; padding: 2px 0; }
+.ev-refuse { animation: ev-refuse 0.4s 2; }
+@keyframes ev-refuse { 50% { background: #800; } }
+.ev-menu { border-top: 1px solid #666; background: #111; padding: 2px; display: flex; flex-wrap: wrap; gap: 2px; max-width: 260px; }
+.ev-mi { border: 1px solid #777; background: #444; color: #fff; padding: 0 4px; }
+.ev-mi-head { width: 100%; background: transparent; border: none; color: #aaa; }
+.ev-mi-on { background: #2a6; }
+.ev-mi-off { color: #777; background: #222; border-color: #444; }
+.ev-mi-green { background: #154; }
+.ev-mi-sup { color: #aaa; font-style: italic; }
+
+/* Conflict alert (TI 6110.100 4.3.10): the FDB text array, leader and position symbol blink
+   bright/dim while the flight is eligible for CA display; the vector blinks on the canvas. */
+body.stca-dim .ac-group.stca > * { opacity: 0.4; }
+/* BUSY cursor: hourglass outline, white on black (TI 6110.100 6.1.1) */
+.mca-busy { color: #ffffff; background: #000000; }
+
+/* D-side trial plan label (station link, ours: EDST Options Menu). */
+.dside-trial-lbl { color: #d0d0d0; font-family: var(--eram-font); font-size: 12px; white-space: nowrap; background: none; border: 0; }
+
+/* MCA / RA view menus (TI 6110.100 Figs 6-2, 6-6), drawn like the scope's other view menus */
+.mcara-vmenu {
+    position: fixed; z-index: 1200; background: #000; border: 1px solid #666;
+    font-family: var(--eram-font); font-size: 13px; line-height: 18px; color: #BBBBBB;
+    user-select: none; min-width: 120px;
+}
+.mcara-vmenu, .mcara-vmenu * { cursor: var(--eram-cursor) !important; }
+.mcara-vmenu-title { display: flex; justify-content: space-between; padding: 2px 4px 2px 8px; border-bottom: 1px solid #666; }
+.mcara-vmenu-x { padding: 0 6px; font-weight: bold; }
+.mcara-vmenu-x:hover, .mcara-vmenu-row:hover { color: #fff; }
+.mcara-vmenu-row { padding: 2px 8px; border-bottom: 1px solid #333; }
+
+/* Toolbar widgets: Range View slider and presets (TI 6110.100 3.1, Fig 3-1), Altitude Limits
+   boxes (CRC), Draw menu circle location box (5.5). Drawn on the toolbar's black cells. */
+.tb-btn.tb-widget { background: #000; color: #fff; font-family: var(--eram-font); font-size: 11px; cursor: var(--eram-cursor); }
+.tb-btn.tb-widget .tbw-cell { flex: 1; display: flex; align-items: center; justify-content: center; border: 1px solid #333; }
+.tb-btn.tb-widget .tbw-cell:hover { border-color: #fff; }
+.tb-btn.tbw-preset { width: 56px; }
+.tb-btn.tbw-preset.tbw-grayed .tbw-cell { color: #777; }
+.tb-btn.tbw-slider { width: 264px; align-items: center; padding: 0 6px; gap: 8px; }
+.tbw-range-read { min-width: 4ch; text-align: right; }
+.tbw-track { position: relative; flex: 1; height: 10px; background: #333; border: 1px solid #777; }
+.tbw-thumb { position: absolute; top: -4px; width: 8px; height: 16px; background: #C7C7C7; }
+.tbw-slider.tbw-dragging .tbw-thumb { background: #fff; outline: 1px solid #fff; }
+.tbw-input { background: #000; color: #fff; border: 1px solid #fff; font: inherit; padding: 0 2px; text-transform: uppercase; outline: none; }
+.tb-btn.tbw-altlim { width: 176px; }
+.tb-btn.tbw-altlim .tbw-box { flex: 1; display: flex; flex-direction: column; align-items: center; justify-content: center; border: 1px solid #333; }
+.tb-btn.tbw-altlim .tbw-box:hover { border-color: #fff; }
+.tb-btn.tbw-altlim .tbw-lbl, .tb-btn.tbw-circleloc .tbw-lbl { font-size: 9px; color: #ccc; }
+.tb-btn.tbw-circleloc { width: 120px; flex-direction: column; align-items: center; justify-content: center; }
+.tb-btn.tbw-circleloc .tbw-val { min-height: 12px; color: #f08070; }
+
+/* Draw annotations (TI 6110.100 5.2-5.3). Handles take clicks only while the Draw toolbar is up. */
+.eram-draw-svg { position: absolute; inset: 0; width: 100%; height: 100%; z-index: 450; pointer-events: none; overflow: visible; }
+.eram-draw-svg .eram-draw-text { font-family: var(--eram-font); white-space: pre; }
+.eram-draw-svg.menu-open .eram-draw-handle { pointer-events: all; cursor: var(--eram-cursor); }
+.eram-draw-capture { position: absolute; inset: 0; z-index: 460; display: none; cursor: crosshair; }
+.eram-draw-input { position: absolute; z-index: 470; background: #000; color: #fff; border: 1px solid #fff; font-family: var(--eram-font); text-transform: uppercase; resize: none; outline: none; padding: 0 2px; width: 22ch; }
+
+/* PREF SET menu (TI 6110.100 5.1, Fig 5-1) */
+.eram-prefset { position: fixed; z-index: 1300; background: #000; border: 1px solid #777; min-width: 110px; font-family: var(--eram-font); font-size: 12px; color: #fff; user-select: none; }
+.eram-prefset, .eram-prefset * { cursor: var(--eram-cursor) !important; }
+.eram-prefset .ps-item { padding: 2px 8px; border-bottom: 1px solid #333; }
+.eram-prefset .ps-item:hover { outline: 1px solid #fff; }
+.eram-prefset .ps-cmd { background: #0000D4; }
+.eram-prefset .ps-on, .eram-prefset .ps-marked { background: #C7C7C7; color: #000; }
+.eram-prefset .ps-empty { padding: 2px 8px; color: #777; }
+.eram-prefset .ps-input { width: calc(100% - 4px); margin: 2px; background: #000; color: #fff; border: 1px solid #fff; font: inherit; text-transform: uppercase; outline: none; }
+.eram-prefset .ps-msg { padding: 2px 8px; color: #ccc; font-size: 11px; }

@@ -80,12 +80,33 @@ var user = Environment.GetEnvironmentVariable("SFDPS_USER") ?? "";
 var pass = Environment.GetEnvironmentVariable("SFDPS_PASS") ?? "";
 var queue = Environment.GetEnvironmentVariable("SFDPS_QUEUE") ?? "";
 
-// STDDS credentials (ASDE-X / SMES)
-var stddsUser = Environment.GetEnvironmentVariable("SCDSCONNECTION__USERNAME") ?? "";
-var stddsPass = Environment.GetEnvironmentVariable("SCDSCONNECTION__PASSWORD") ?? "";
-var stddsQueue = Environment.GetEnvironmentVariable("SCDSCONNECTION__QUEUENAME") ?? "";
-var stddsHost = Environment.GetEnvironmentVariable("SCDSCONNECTION__HOST") ?? "tcps://ems2.swim.faa.gov:55443";
-var stddsVpn = Environment.GetEnvironmentVariable("SCDSCONNECTION__MESSAGEVPN") ?? "STDDS";
+// STDDS credentials (ASDE-X / SMES / TAIS / TDES)
+//
+// SWIMSERVER_STDDS_QUEUE (and optionally _USER/_PASS) gives this process its OWN STDDS queue.
+// Without it, SwimServer and swimreader-stdds bind the same queue, and a Solace queue hands each
+// message to ONE consumer: measured, a TAIS track here updated every 16-18 s (median) against
+// 5.1 s in the STARS service, so the TAIS page, the NAS map's terminal targets, STARS replay
+// recordings and the scratchpad collector all saw about a quarter of the traffic. Unset = the
+// shared queue, exactly as before.
+static string? EnvOrNull(string k) => Environment.GetEnvironmentVariable(k) is { Length: > 0 } v ? v : null;
+var ownStddsQueue = EnvOrNull("SWIMSERVER_STDDS_QUEUE");
+var stddsUser = (ownStddsQueue is null ? null : EnvOrNull("SWIMSERVER_STDDS_USER"))
+    ?? Environment.GetEnvironmentVariable("SCDSCONNECTION__USERNAME") ?? "";
+var stddsPass = (ownStddsQueue is null ? null : EnvOrNull("SWIMSERVER_STDDS_PASS"))
+    ?? Environment.GetEnvironmentVariable("SCDSCONNECTION__PASSWORD") ?? "";
+var stddsQueue = ownStddsQueue ?? Environment.GetEnvironmentVariable("SCDSCONNECTION__QUEUENAME") ?? "";
+Console.WriteLine(ownStddsQueue is null
+    ? "[STDDS] shared queue with swimreader-stdds (set SWIMSERVER_STDDS_QUEUE for a full feed)"
+    : "[STDDS] own queue (SWIMSERVER_STDDS_QUEUE)");
+// The own queue can live on a different broker than the shared one: SCDS assigns the host per
+// subscription (seen: ems2 for the first STDDS subscription, ems4 for the second), and a queue
+// exists only on its own broker. So _HOST/_VPN follow the same rule as _USER/_PASS: read only
+// when SWIMSERVER_STDDS_QUEUE is set, otherwise the SCDSCONNECTION__ values.
+var stddsHost = (ownStddsQueue is null ? null : EnvOrNull("SWIMSERVER_STDDS_HOST"))
+    ?? Environment.GetEnvironmentVariable("SCDSCONNECTION__HOST") ?? "tcps://ems2.swim.faa.gov:55443";
+var stddsVpn = (ownStddsQueue is null ? null : EnvOrNull("SWIMSERVER_STDDS_VPN"))
+    ?? Environment.GetEnvironmentVariable("SCDSCONNECTION__MESSAGEVPN") ?? "STDDS";
+if (ownStddsQueue is not null) Console.WriteLine($"[STDDS] own queue host {stddsHost}, VPN {stddsVpn}");
 
 // TFMS credentials (Traffic Flow Management)
 var tfmsUser = Environment.GetEnvironmentVariable("TFMS_USER") ?? "";
@@ -275,6 +296,94 @@ itws.SetHistoryDir(Path.Combine(Directory.GetCurrentDirectory(), "itws-history")
 // TBFM bridge — own Solace session for metering schedules (ERAM STA / DELAY RDBs)
 var tbfm = new TbfmBridge(tbfmUser, tbfmPass, tbfmQueue, tbfmHost, tbfmVpn);
 
+// Per-flight metering outcomes (TBFM + TFMS runway times + SFDPS EDCT), one line per flight per
+// day, behind /tbfm/report. TBFM/TFMS keep no history of their own; see FlowOutcomeRecorder.
+var flowRecorder = new FlowOutcomeRecorder(Path.Combine(Directory.GetCurrentDirectory(), "flow-outcomes"),
+    (aid, apt, dep) =>
+    {
+        static string Lid(string? a) => a is { Length: 4 } && (a[0] == 'K' || a[0] == 'P') ? a[1..] : (a ?? "");
+        var t = tfms.FindByCallsign(aid, apt);
+        if (t != null && !string.Equals(Lid(t.ArrArpt), Lid(apt), StringComparison.OrdinalIgnoreCase)) t = null;
+        DateTime? edct = null, atd = null;
+        var legs = flights.Values.Where(f => string.Equals(f.Callsign, aid, StringComparison.OrdinalIgnoreCase)
+                                          && string.Equals(Lid(f.Destination), Lid(apt), StringComparison.OrdinalIgnoreCase));
+        if (TrackRoutes.CurrentLegFirst(legs).FirstOrDefault() is { } sf)
+        {
+            edct = FlowOutcomeRecorder.ParseIso(sf.EdctTime);
+            atd = FlowOutcomeRecorder.ParseIso(sf.ActualDepartureTime);
+        }
+        if (t == null && edct == null && atd == null) return null;
+        return new FlowJoin(On: t?.RunwayArrival, Off: t?.RunwayDeparture ?? atd,
+                            OrigArr: t?.OriginalArrival, OrigDep: t?.OriginalDeparture,
+                            Edct: edct, TfmsStatus: t?.FlightStatus);
+    });
+
+// Per-flight EDCT outcomes (every flight SFDPS gives a controlled departure time), behind the
+// RT-FSA style compliance report at /tfm/compliance. See CtlOutcomeRecorder.
+var ctlRecorder = new CtlOutcomeRecorder(Path.Combine(Directory.GetCurrentDirectory(), "ctl-outcomes"),
+    lid =>
+    {
+        var n = nasrData;
+        if (n == null) return (null, true);   // NASR not loaded yet: don't call everything international
+        if (n.AirportInfo.TryGetValue(lid, out var a)) return (string.IsNullOrEmpty(a.Artcc) ? null : a.Artcc, true);
+        if (n.AirportInfoIcao.TryGetValue(lid, out var b)) return (string.IsNullOrEmpty(b.Artcc) ? null : b.Artcc, true);
+        return (null, false);
+    });
+
+// Airborne holding, landings and the finals load per arrival field, from SFDPS radar tracks.
+// Rules ported from vatflow (Matt); see ArrivalWatch.
+var arrivalWatch = new ArrivalWatch();
+
+// POET FCA/FEA history (FcaHistory): every flow area TFMS publishes, kept after it ends.
+// ARTCC high boundaries for POET's filed departure/arrival center and filed centers.
+var artccBounds = new ArtccBounds(Path.Combine(Directory.GetCurrentDirectory(), "wwwroot", "ARTCC_BOUND.geojson"));
+var fcaHistory = new FcaHistory(Path.Combine(Directory.GetCurrentDirectory(), "fca-history"));
+// POET-style post-ops history: every departed TFMS leg with planned vs actual OFF/ON, air time,
+// arrival fix change, radar holding, NRP and EDCT, one line per leg in postops/. See PostOpsRecorder.
+var postOps = new PostOpsRecorder(Path.Combine(Directory.GetCurrentDirectory(), "postops"),
+    (aid, dep, arr) =>
+    {
+        static string Lid(string? a) => a is { Length: 4 } && (a[0] == 'K' || a[0] == 'P') ? a[1..] : (a ?? "");
+        var legs = flights.Values.Where(f => string.Equals(f.Callsign, aid, StringComparison.OrdinalIgnoreCase)
+                                          && string.Equals(Lid(f.Destination), Lid(arr), StringComparison.OrdinalIgnoreCase));
+        if (TrackRoutes.CurrentLegFirst(legs).FirstOrDefault() is not { } sf) return null;
+        bool nrp = sf.Remarks is { Length: > 0 } rmk
+                   && System.Text.RegularExpressions.Regex.IsMatch(rmk, @"(^|[^A-Z0-9])NRP([^A-Z0-9]|$)",
+                       System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+        var (filed, route, filedNm, flownNm, ctrs) = PostOpsRoutes(sf);
+        return new PostOpsJoin(FlowOutcomeRecorder.ParseIso(sf.EdctTime), nrp,
+            FlowOutcomeRecorder.ParseIso(sf.ActualDepartureTime), filed, route, filedNm, flownNm, ctrs);
+    });
+
+// POET's filed route, Distance metric and filed centers for one SFDPS leg as it closes. The filed
+// route is the first one SFDPS sent; flown distance is the tracked path, joined to the airports at
+// each end when the track starts or ends near them. A track that began before a restart (no first
+// position) has no flown distance.
+(string? filed, string? route, int? filedNm, int? flownNm, string? ctrs) PostOpsRoutes(FlightState sf)
+{
+    var filed = string.IsNullOrWhiteSpace(sf.OriginalRoute) ? sf.Route : sf.OriginalRoute;
+    if (string.IsNullOrWhiteSpace(filed)) return (null, null, null, null, null);
+    var route = !string.IsNullOrWhiteSpace(sf.Route) && sf.Route != filed ? sf.Route : null;
+    var nasr = nasrData;
+    if (nasr is null) return (filed, route, null, null, null);
+    var pts = NasrService.ResolveRoute(filed, sf.Origin, sf.Destination, nasr)
+        .Select(p => (lat: p[0], lon: p[1])).ToList();
+    var dep = string.IsNullOrEmpty(sf.Origin) ? null : NasrService.LookupAirport(sf.Origin, nasr);
+    var arr = string.IsNullOrEmpty(sf.Destination) ? null : NasrService.LookupAirport(sf.Destination, nasr);
+    int? filedNm = pts.Count >= 2 ? (int)Math.Round(ArtccBounds.PathNm(pts)) : null;
+    int? flownNm = null;
+    if (sf.FirstLat is { } fl && sf.FirstLon is { } fo && sf.FlownNm > 0)
+    {
+        double nm = sf.FlownNm;
+        if (dep != null && NasrService.HaversineNm(dep.Lat, dep.Lon, fl, fo) is var d0 && d0 < 100) nm += d0;
+        if (arr != null && sf.Latitude is { } la && sf.Longitude is { } lo
+            && NasrService.HaversineNm(arr.Lat, arr.Lon, la, lo) is var d1 && d1 < 60) nm += d1;
+        flownNm = (int)Math.Round(nm);
+    }
+    var list = pts.Count >= 2 ? artccBounds.CentersAlong(pts) : new List<string>();
+    return (filed, route, filedNm, flownNm, list.Count > 0 ? string.Join(' ', list) : null);
+}
+
 // STARS bridge — vNAS profile cache (no Solace; HTTP fetch from data-api.vnas.vatsim.net)
 var starsHttp = new HttpClient { Timeout = TimeSpan.FromSeconds(30) };
 starsHttp.DefaultRequestHeaders.UserAgent.ParseAdd("SwimReader-STARS/1.0");
@@ -294,11 +403,25 @@ var eramAirspace = new VnasAirspace(airspaceHttp,
 var stddsMessageCounts = new ConcurrentDictionary<string, long>();
 // Keep one small XML sample per key (first seen only, capped at 2KB)
 var stddsSamples = new ConcurrentDictionary<string, string>();
+// APDS runway visual range and ISMC link status. Both arrive on the STDDS queue at a few
+// messages a minute; see ApdsRvr / StddsStatus.
+var apdsRvr = new ApdsRvr();
+var stddsStatus = new StddsStatus();
+// D-ATIS from TDES, read by shape since its schema is not known here; see DatisStore.
+var datis = new DatisStore();
+tdls.Datis = datis;
 
-asdex.OnOtherMessage = (topic, body) =>
+// Runs on the STDDS receiver threads OUTSIDE the process gates (see AsdexBridge.PrepareOther):
+// parsing and the telemetry counters below are thread-safe, and the returned action is the
+// state update, which the receiver runs under that sub-service's gate.
+asdex.PrepareOther = (topic, body) =>
 {
-    tdls.ProcessMessage(topic, body);
-    tais.ProcessMessage(topic, body);
+    Action? apply =
+        tdls.Prepare(topic, body)
+        ?? tais.Prepare(topic, body)
+        ?? (topic.StartsWith("APDS/", StringComparison.OrdinalIgnoreCase) ? () => apdsRvr.Process(body)
+          : topic.StartsWith("ISMC/", StringComparison.OrdinalIgnoreCase) ? () => stddsStatus.Process(body)
+          : null);
 
     // Lightweight telemetry: extract topic prefix + root element name
     var slash = topic.IndexOf('/');
@@ -329,6 +452,7 @@ asdex.OnOtherMessage = (topic, body) =>
     // Store first sample (truncated to 2KB)
     if (!stddsSamples.ContainsKey(key))
         stddsSamples.TryAdd(key, body.Length > 2048 ? body[..2048] + "\n... (truncated)" : body);
+    return apply;
 };
 
 // ── ASP.NET Core setup ──────────────────────────────────────────────────────
@@ -366,6 +490,11 @@ builder.Services.Configure<GzipCompressionProviderOptions>(o => o.Level = Compre
 builder.Services.AddApiDocs();
 var app = builder.Build();
 app.UseResponseCompression();
+
+// ── Keep the site out of search engines (Services/NoIndex.cs) ────────────────
+// First, so the HTTPS redirect and the gate's 401 carry X-Robots-Tag too, and robots.txt
+// is readable without signing in.
+NoIndex.Use(app);
 
 // ── Force HTTPS for external traffic ─────────────────────────────────────────
 // Cloudflare terminates TLS and forwards over the tunnel as plain HTTP, tagging the
@@ -442,97 +571,9 @@ if (gate is not null)
     Console.WriteLine("[GATE] Private gate active (Basic Auth + session cookie)");
 }
 
-// ── Local edition: setup page + config save ──────────────────────────────────
-// Only wired in local mode. Lets the user paste their SWIM SCDS credentials into a
-// browser form; saved to swimreader.config.json next to the exe and applied on restart.
+// ── Local edition: setup page + config save (Routes/SetupRoutes.cs) ───────────
 if (localMode)
-{
-    // Keys the setup form manages, mapped to the env vars the rest of Program.cs reads.
-    var setupKeys = new[]
-    {
-        "SFDPS_HOST", "SFDPS_VPN", "SFDPS_USER", "SFDPS_PASS", "SFDPS_QUEUE",
-        "SCDSCONNECTION__HOST", "SCDSCONNECTION__MESSAGEVPN", "SCDSCONNECTION__USERNAME", "SCDSCONNECTION__PASSWORD", "SCDSCONNECTION__QUEUENAME",
-        "TFMS_HOST", "TFMS_VPN", "TFMS_USER", "TFMS_PASS", "TFMS_QUEUE",
-        "TFDM_HOST", "TFDM_VPN", "TFDM_USER", "TFDM_PASS", "TFDM_QUEUE",
-        "ITWS_HOST", "ITWS_VPN", "ITWS_USER", "ITWS_PASS", "ITWS_QUEUE",
-        "TBFM_HOST", "TBFM_VPN", "TBFM_USER", "TBFM_PASS", "TBFM_QUEUE",
-        "SWIM_PORT", "REPLAY_CAP_GB",
-    };
-
-    // Current values (passwords masked) so the form can pre-fill without leaking secrets.
-    app.MapGet("/api/setup", () =>
-    {
-        var vals = new Dictionary<string, string>();
-        foreach (var k in setupKeys)
-        {
-            var v = Environment.GetEnvironmentVariable(k) ?? "";
-            if (k.EndsWith("PASS") || k.EndsWith("PASSWORD"))
-                v = string.IsNullOrEmpty(v) ? "" : "••••••••"; // dots = a value is set
-            vals[k] = v;
-        }
-        return Results.Json(new { keys = setupKeys, values = vals, configPath, port = bindPort });
-    });
-
-    // Save form → merge into config file. Empty fields keep the existing value; the dot
-    // placeholder means "unchanged". A restart re-reads the file and reconnects Solace.
-    app.MapPost("/api/setup", async (HttpContext ctx) =>
-    {
-        Dictionary<string, string>? incoming;
-        try { incoming = await JsonSerializer.DeserializeAsync<Dictionary<string, string>>(ctx.Request.Body); }
-        catch { return Results.BadRequest(new { error = "invalid JSON" }); }
-        if (incoming is null) return Results.BadRequest(new { error = "empty body" });
-
-        Dictionary<string, string> cfg;
-        try { cfg = File.Exists(configPath) ? (JsonSerializer.Deserialize<Dictionary<string, string>>(File.ReadAllText(configPath)) ?? new()) : new(); }
-        catch { cfg = new(); }
-
-        foreach (var k in setupKeys)
-        {
-            if (!incoming.TryGetValue(k, out var v)) continue;
-            if (v is null) continue;
-            v = v.Trim();
-            // Ignore the masking placeholder so a blank re-save doesn't wipe a stored secret.
-            if (v.All(c => c == '•')) continue;
-            if (v.Length == 0) { cfg.Remove(k); continue; }
-            cfg[k] = v;
-        }
-        try
-        {
-            File.WriteAllText(configPath, JsonSerializer.Serialize(cfg, new JsonSerializerOptions { WriteIndented = true }));
-        }
-        catch (Exception ex) { return Results.Json(new { ok = false, error = ex.Message }, statusCode: 500); }
-        return Results.Json(new { ok = true, saved = configPath });
-    });
-
-    // Fresh download with no credentials yet ⇒ send the browser to /setup.
-    bool configuredNow = haveEnvCreds
-        || !string.IsNullOrEmpty(Environment.GetEnvironmentVariable("SFDPS_USER"))
-        || !string.IsNullOrEmpty(Environment.GetEnvironmentVariable("TFDM_USER"))
-        || !string.IsNullOrEmpty(Environment.GetEnvironmentVariable("SCDSCONNECTION__USERNAME"));
-    if (!configuredNow)
-    {
-        app.Use(async (ctx, next) =>
-        {
-            var p = ctx.Request.Path.Value ?? "/";
-            bool allowed = p.StartsWith("/setup") || p.StartsWith("/api/setup")
-                || p.EndsWith(".css") || p.EndsWith(".js") || p.EndsWith(".ttf") || p.EndsWith(".woff") || p.EndsWith(".woff2");
-            if (p == "/" || (!allowed && p == "/home/"))
-            {
-                ctx.Response.Redirect("/setup");
-                return;
-            }
-            await next();
-        });
-    }
-    // Serve the setup page (both /setup and /setup/).
-    app.MapGet("/setup", (HttpContext ctx) =>
-    {
-        var f = Path.Combine(builder.Environment.WebRootPath ?? "wwwroot", "setup", "index.html");
-        return File.Exists(f) ? Results.File(f, "text/html") : Results.NotFound();
-    });
-
-    Console.WriteLine("[LOCAL] /setup available" + (configuredNow ? "" : " (unconfigured — redirecting to /setup)"));
-}
+    SetupRoutes.Register(app, configPath, bindPort, haveEnvCreds, builder.Environment.WebRootPath ?? "wwwroot");
 
 // Reveal-sensitive API responses vary by the LADD reveal cookie: the same URL returns
 // masked identities when signed out and real ones when signed in. Without this they carry
@@ -557,6 +598,9 @@ app.Use(async (ctx, next) =>
     await next();
 });
 
+// The tower IDS is shelved (code kept, page off); see IdsRoutes.Shelved.
+if (IdsRoutes.Shelved) IdsRoutes.Shelve(app);
+
 app.UseDefaultFiles();
 var contentTypes = new Microsoft.AspNetCore.StaticFiles.FileExtensionContentTypeProvider();
 contentTypes.Mappings[".geojson"] = "application/geo+json";
@@ -565,8 +609,13 @@ app.UseStaticFiles(new StaticFileOptions
     ContentTypeProvider = contentTypes,
     OnPrepareResponse = ctx =>
     {
-        // Prevent Cloudflare from caching stale static files
-        ctx.Context.Response.Headers["Cache-Control"] = "no-cache";
+        // A URL whose ?v= is this file's own mtime (AssetVersion.StampFiles) names one exact build
+        // of the file, so browsers and Cloudflare may keep it; a change gives it a new URL. Anything
+        // else, including a hand-kept ?v=4, is revalidated every time so it can never go stale.
+        ctx.Context.Response.Headers["Cache-Control"] =
+            AssetVersion.IsStamped(ctx.Context.Request.Query["v"].ToString(), ctx.File.LastModified.UtcTicks)
+            ? "public, max-age=31536000, immutable"
+            : "no-cache";
     }
 });
 app.UseWebSockets();
@@ -647,6 +696,16 @@ var serverCtx = new ServerContext
     Tfdm = tfdm,
     Itws = itws,
     Tbfm = tbfm,
+    Flow = tbfm.Configured ? flowRecorder : null,
+    Ctl = ctlRecorder,
+    Arrivals = arrivalWatch,
+    PostOps = postOps,
+    FcaHistory = fcaHistory,
+    ArtccBounds = artccBounds,
+    FindAirport = airportDir.Find,
+    Rvr = apdsRvr,
+    Datis = datis,
+    StddsStatus = stddsStatus,
     Stars = stars,
     EramRecorder = eramRecorder,
     ReplayServer = replayServer,
@@ -694,6 +753,10 @@ HeatmapRoutes.Register(app, serverCtx, replayDir);   // /heatmap: per-facility t
 
 // TFMS: WebSocket flight + TMI streams + /api/tfms/* REST
 TfmsRoutes.Register(app, serverCtx);
+// TSD route data: ATCSCC reroutes, Playbook, CDRs, preferred routes (public fly.faa.gov data)
+var faaRoutes = new FaaRouteService(Path.Combine(Directory.GetCurrentDirectory(), "faa-routes"), () => nasrData);
+faaRoutes.Start();
+RerouteRoutes.Register(app, serverCtx, faaRoutes);
 TfdmRoutes.Register(app, serverCtx);
 TbfmRoutes.Register(app, serverCtx);
 
@@ -705,7 +768,10 @@ StarsRoutes.Register(app, serverCtx);
 
 // ERAM: /ws snapshot/batch WebSocket + /api/event-xml + /api/flights + /api/stats
 EramRoutes.Register(app, serverCtx);
+EdstRoutes.Register(app, serverCtx, faaRoutes);   // /eram/edst: D-side Aircraft List and Departure List
+FdioRoutes.Register(app, serverCtx);   // /fdio: FDIO strip printer and terminal
 AirspaceRoutes.Register(app, serverCtx);
+WxRoutes.Register(app, serverCtx);   // /api/wx: SIGMETs, CWAs and winds aloft from AWC for the EDST SIG and WIND views
 
 // /api/track/{callsign} — aggregate one callsign across all sources (mobile track page)
 TrackRoutes.Register(app, serverCtx);
@@ -730,6 +796,12 @@ MiscRoutes.Register(app, serverCtx);
 
 // Airport Operations board (/airport) — NASR runways + METAR, see AirportOpsRoutes
 AirportOpsRoutes.Register(app, serverCtx);
+// Tower information display (/ids/{apt}), see IdsRoutes. Shelved 2026-12-21: not registered.
+if (!IdsRoutes.Shelved) IdsRoutes.Register(app, serverCtx);
+// Departure Spacing Program tower screen (/dsp/{apt}), a period replica, see DspRoutes
+DspRoutes.Register(app, serverCtx);
+// APDS runway visual range + ISMC STDDS link status
+StddsRoutes.Register(app, serverCtx);
 
 // STARS NEXRAD single-radar product proxy (per-station GIF from NWS).
 NexradStarsRoutes.Register(app, serverCtx);
@@ -894,13 +966,6 @@ var cacheJsonOpts = new JsonSerializerOptions
     DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull
 };
 
-FlightCacheService.Load(flights, cacheDir, cacheJsonOpts);
-sectorTracker.Load(cacheDir);
-airspaceBridge.SetCacheDir(cacheDir);
-airspaceBridge.Load(cacheDir);
-tbfm.SetCacheDir(cacheDir);
-tbfm.LoadAdaptation(cacheDir);   // TBFM publishes adaptation rarely; keep what we've seen
-
 // ── Flight history persistence (save purged flights to daily JSONL files) ─────
 // History budget: keep total disk usage under 85%. Calculated dynamically each cleanup cycle.
 var historyJsonOpts = new JsonSerializerOptions
@@ -908,6 +973,21 @@ var historyJsonOpts = new JsonSerializerOptions
     PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
     DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull
 };
+
+// A cache too old to resume from still holds flights that were never archived (the purge timer
+// archives a flight when it expires, and these expired while we were down), so they go straight
+// to the history files instead of being dropped.
+FlightCacheService.Load(flights, cacheDir, cacheJsonOpts,
+    archiveStale: f => FlightHistoryService.Save(f, historyDir, historyJsonOpts));
+sectorTracker.Load(cacheDir);
+airspaceBridge.SetCacheDir(cacheDir);
+airspaceBridge.Load(cacheDir);
+tbfm.SetCacheDir(cacheDir);
+tbfm.LoadAdaptation(cacheDir);   // TBFM publishes adaptation rarely; keep what we've seen
+flowRecorder.LoadPending(cacheDir);   // metered flights still in the air when we stopped
+tfms.Advisories.Load(cacheDir, DateTime.UtcNow);   // TMI advisories: a program is advised once and lasts hours
+ctlRecorder.LoadPending(cacheDir);    // controlled flights not yet departed when we stopped
+postOps.LoadPending(cacheDir);        // legs still open when we stopped
 
 // Initialize flight pinning (server-side persistence of user-protected flights)
 FlightPinService.Initialize(historyDir, historyJsonOpts);
@@ -1218,7 +1298,7 @@ var purgeTimer = new Timer(_ =>
     var poCutoff = DateTime.UtcNow.AddMinutes(-3);
     foreach (var (gufi, f) in flights)
     {
-        if (f.LastSeen < cutoff)
+        if (f.LastSeen < cutoff && !FlightRetention.KeepProposed(f, DateTime.UtcNow))
         {
             flights.TryRemove(gufi, out FlightState? _);
             eramRecorder.RecordRemove(new { gufi }, DateTime.UtcNow);
@@ -1400,6 +1480,44 @@ var aircraftSaveTimer = new Timer(_ => aircraftDb.Save(), null, TimeSpan.FromMin
 
 // Batch broadcast timers — flush dirty flights to all connected clients
 var batchTimer = new Timer(_ => FlushDirtyBatch(_dirty), null, TimeSpan.FromSeconds(1), TimeSpan.FromSeconds(1));
+// One flight per airplane across the centers' copies, and its lifecycle; see FlightGroups.
+var flightGroupTimer = new Timer(_ =>
+{
+    try
+    {
+        var nasrNow = nasrData;
+        FlightGroups.Apply(flights.Values, DateTime.UtcNow, nasrNow is null ? null
+            : id => AirportOpsRoutes.Lookup(nasrNow, id) is { } a ? (a.Lat, a.Lon, a.ElevFt) : null);
+    }
+    catch (Exception ex) { Console.Error.WriteLine($"[GROUPS] {ex.GetType().Name}: {ex.Message}"); }
+}, null, TimeSpan.FromSeconds(5), TimeSpan.FromSeconds(5));
+
+// Holding and landing detection over every positioned flight with a destination; see ArrivalWatch.
+var arrivalWatchTimer = new Timer(_ =>
+{
+    try
+    {
+        var nasrNow = nasrData;
+        if (nasrNow is null) return;
+        var now = DateTime.UtcNow;
+        var samples = new List<ArrivalWatch.Sample>();
+        foreach (var f in flights.Values)
+        {
+            if (f.Latitude is not { } lat || f.Longitude is not { } lon || string.IsNullOrEmpty(f.Callsign)
+                || string.IsNullOrEmpty(f.Destination) || f.LastPositionTime == default) continue;
+            if (now - f.LastPositionTime > TimeSpan.FromMinutes(20)) continue;
+            if (LaddService.IsBlocked(f.Callsign, f.Registration, f.ModeSCode)) continue;
+            var fix = f.PositionFixTime != default ? f.PositionFixTime : f.LastPositionTime;
+            samples.Add(new ArrivalWatch.Sample(f.Callsign, f.Destination, lat, lon, f.ReportedAltitude,
+                f.GroundSpeed, f.TrackVelocityX, f.TrackVelocityY, fix,
+                string.Equals(f.FlightStatus, "COMPLETED", StringComparison.OrdinalIgnoreCase),
+                f.Origin, f.AircraftType, f.STAR));
+        }
+        arrivalWatch.Update(samples, id => AirportOpsRoutes.Lookup(nasrNow, id) is { } a
+            ? new ArrivalWatch.Field(a.Lat, a.Lon, a.ElevFt ?? 0) : null, now);
+    }
+    catch (Exception ex) { Console.Error.WriteLine($"[ARRWATCH] {ex.GetType().Name}: {ex.Message}"); }
+}, null, TimeSpan.FromSeconds(20), TimeSpan.FromSeconds(10));
 
 // Per-sector tracker: snapshot every minute so closed sectors still show on
 // the /sectors timeline. Transition counts accrue lazily via ProcessFlight.
@@ -1419,6 +1537,7 @@ var sectorTrackerTimer = new Timer(_ =>
 // ASDEX: flush dirty airports every 1s, purge stale tracks every 10s
 var asdexBatchTimer = new Timer(_ => asdex.FlushDirty(), null, TimeSpan.FromSeconds(1), TimeSpan.FromSeconds(1));
 var asdexPurgeTimer = new Timer(_ => asdex.PurgeStaleTracks(), null, TimeSpan.FromSeconds(10), TimeSpan.FromSeconds(10));
+var stddsAuxPurgeTimer = new Timer(_ => { apdsRvr.Purge(); stddsStatus.Purge(); datis.Purge(); }, null, TimeSpan.FromMinutes(5), TimeSpan.FromMinutes(5));
 
 // TDLS: flush new messages every 1s, purge stale aircraft every 60s
 var tdlsFlushTimer = new Timer(_ => tdls.FlushDirty(), null, TimeSpan.FromSeconds(1), TimeSpan.FromSeconds(1));
@@ -1426,9 +1545,23 @@ var tdlsPurgeTimer = new Timer(_ => tdls.PurgeStale(), null, TimeSpan.FromSecond
 var taisFlushTimer = new Timer(_ => tais.FlushDirty(), null, TimeSpan.FromSeconds(1), TimeSpan.FromSeconds(1));
 var taisPurgeTimer = new Timer(_ => tais.PurgeStaleTracks(), null, TimeSpan.FromSeconds(10), TimeSpan.FromSeconds(10));
 var tfmsFlushTimer = new Timer(_ => tfms.FlushDirty(), null, TimeSpan.FromSeconds(2), TimeSpan.FromSeconds(2));
-var tfmsPurgeTimer = new Timer(_ => { tfms.PurgeStale(); tfms.PurgeFlow(); }, null, TimeSpan.FromSeconds(60), TimeSpan.FromSeconds(60));
+var tfmsPurgeTimer = new Timer(_ =>
+{
+    // Before the purge: an area is copied to the POET FCA/FEA history before TFMS's copy is dropped.
+    try
+    {
+        var now = DateTime.UtcNow;
+        fcaHistory.Record(tfms.AllFcas().Select(f => new FcaHistory.Rec(f.FcaId, f.Name, f.Type, f.Reason, f.Status, f.Facility,
+            f.Start, f.End, f.FloorFt, f.CeilingFt, f.Shape, f.Points, tfms.FcaFlightCount(f.FcaId), f.LastSeen)), now);
+    }
+    catch (Exception ex) { Console.Error.WriteLine("[FCA] history: " + ex.Message); }
+    tfms.PurgeStale(); tfms.PurgeFlow();
+    tfms.Advisories.Purge(DateTime.UtcNow); tfms.Advisories.SaveIfDirty(cacheDir);
+}, null, TimeSpan.FromSeconds(60), TimeSpan.FromSeconds(60));
 var tfdmFlushTimer = new Timer(_ => tfdm.FlushDirty(), null, TimeSpan.FromSeconds(2), TimeSpan.FromSeconds(2));
 var tfdmPurgeTimer = new Timer(_ => tfdm.PurgeStale(), null, TimeSpan.FromSeconds(60), TimeSpan.FromSeconds(60));
+// One queue-length sample a minute per TFDM airport (the departure queue chart's actual line).
+var tfdmQueueSampleTimer = new Timer(_ => { try { tfdm.SampleQueues(); } catch (Exception ex) { Console.Error.WriteLine("[TFDM] queue sample: " + ex.Message); } }, null, TimeSpan.FromSeconds(30), TimeSpan.FromSeconds(60));
 // Fused NAS index. 2 s cadence, but the pass itself no-ops unless something asked for a
 // snapshot in the last minute - CPU is the scarce resource on the Pi, and an index nobody is
 // looking at should not be built. NAS_FUSION_MS tunes it; 0 disables the timer entirely (a
@@ -1447,6 +1580,73 @@ var nasFusionTimer = nasFusionMs > 0
     : null;
 
 var tbfmPurgeTimer = new Timer(_ => { tbfm.PurgeStale(); tbfm.SaveAdaptationIfDirty(); }, null, TimeSpan.FromSeconds(60), TimeSpan.FromSeconds(60));
+// Metering outcomes: sample every live metered flight once a minute, close the ones TBFM let go of
+// 15 min ago. Sampling runs GroupFlights once (what one /tbfm board request costs) and writes only
+// on close, so ~3,000 small appends a day. Pending accumulators saved every 10 min and on shutdown.
+int flowTicks = 0;
+void SaveFlowPending()
+{
+    if (tbfm.Configured) flowRecorder.SavePending(cacheDir);
+}
+var flowTimer = new Timer(_ =>
+{
+    if (!tbfm.Configured) return;
+    try
+    {
+        var now = DateTime.UtcNow;
+        flowRecorder.Tick(tbfm.OutcomeSamples(now), now);
+        if (++flowTicks % 10 == 0) SaveFlowPending();
+        if (flowTicks % 1440 == 1) flowRecorder.Prune(now);
+    }
+    catch (Exception ex) { Console.WriteLine($"[FLOW] tick failed: {ex.Message}"); }
+}, null, TimeSpan.FromSeconds(90), TimeSpan.FromSeconds(60));
+// Post-ops legs: one pass over TFMS a minute, keeping departed or active flights. Writes only
+// when a leg settles; pending saved every 10 min and on shutdown.
+int postOpsTicks = 0;
+var postOpsTimer = new Timer(_ =>
+{
+    try
+    {
+        var now = DateTime.UtcNow;
+        var holding = arrivalWatch.HoldingKeys(now);
+        // Same rule as ArrivalWatch's keys and PostOpsReport.Lid: only a leading K is dropped.
+        static string Lid(string? a) => PostOpsReport.Lid(a);
+        var samples = new List<PostOpsSample>();
+        foreach (var t in tfms.AllFlightRecords())
+        {
+            if (string.IsNullOrEmpty(t.Callsign) || string.IsNullOrEmpty(t.DepArpt) || string.IsNullOrEmpty(t.ArrArpt)) continue;
+            bool active = string.Equals(t.FlightStatus, "ACTIVE", StringComparison.OrdinalIgnoreCase);
+            if (t.RunwayDeparture == null && t.RunwayArrival == null && !active) continue;
+            var arr = Lid(t.ArrArpt);
+            samples.Add(new PostOpsSample(t.Callsign, Lid(t.DepArpt), arr, t.AircraftType,
+                t.RunwayDeparture, t.RunwayArrival, t.OriginalDeparture, t.OriginalArrival, t.Etd, t.Eta,
+                t.ArrivalFix, t.FlightStatus, holding.Contains(t.Callsign.ToUpperInvariant() + "|" + arr)));
+        }
+        postOps.Tick(samples, now);
+        if (++postOpsTicks % 10 == 0) postOps.SavePending(cacheDir);
+        if (postOpsTicks % 1440 == 1) postOps.Prune(now);
+    }
+    catch (Exception ex) { Console.WriteLine($"[POSTOPS] tick failed: {ex.Message}"); }
+}, null, TimeSpan.FromSeconds(110), TimeSpan.FromSeconds(60));
+// EDCT outcomes: one pass over SFDPS a minute, keeping only flights with an EDCT (a few hundred
+// on a program day). Writes only when a flight settles. Pending saved every 10 min and on shutdown.
+int ctlTicks = 0;
+var ctlTimer = new Timer(_ =>
+{
+    try
+    {
+        var now = DateTime.UtcNow;
+        var samples = CtlOutcomeRecorder.FromFlights(flights.Values,
+            (cs, dep) => tfms.FindByCallsign(cs, dep) is { } t
+                         && string.Equals(CtlOutcomeRecorder.Lid(t.DepArpt), dep, StringComparison.OrdinalIgnoreCase)
+                         ? t.RunwayDeparture : null,
+            tfms.FcaFor, tfms.Advisories.GroundStopFor, tfms.Advisories.GdpInForce, now);
+        ctlRecorder.Tick(samples, now);
+        if (++ctlTicks % 10 == 0) ctlRecorder.SavePending(cacheDir);
+        if (ctlTicks % 1440 == 1) ctlRecorder.Prune(now);
+    }
+    catch (Exception ex) { Console.WriteLine($"[CTL] tick failed: {ex.Message}"); }
+}, null, TimeSpan.FromSeconds(100), TimeSpan.FromSeconds(60));
 // ITWS: persist 24h time-series history to disk every 5 min (and on shutdown)
 var itwsHistoryTimer = new Timer(_ => itws.SaveHistory(), null, TimeSpan.FromMinutes(5), TimeSpan.FromMinutes(5));
 // Centralized disk-budget enforcement across all persisted data (replay + flight-history + tdls-history).
@@ -1512,7 +1712,7 @@ var taisSnapshotTimer = new Timer(_ =>
 
 // Prevent GC from collecting timers in Release mode — JIT considers local vars dead after last use,
 // so timers silently stop firing. Registering a shutdown callback keeps them reachable.
-var allTimers = new[] { radarRefTimer, cacheTimer, purgeTimer, statsTimer, healthTimer, nasrTimer, batchTimer, asdexBatchTimer, asdexPurgeTimer, tdlsFlushTimer, tdlsPurgeTimer, taisFlushTimer, taisPurgeTimer, tfmsFlushTimer, tfmsPurgeTimer, itwsHistoryTimer, budgetTimer, csIndexTimer, eramSnapshotTimer, asdexSnapshotTimer, taisSnapshotTimer, sectorTrackerTimer, nexradRefreshTimer, aircraftSaveTimer /*, poFlushTimer, investigationFlushTimer */ };
+var allTimers = new[] { radarRefTimer, cacheTimer, purgeTimer, statsTimer, healthTimer, nasrTimer, batchTimer, flightGroupTimer, asdexBatchTimer, asdexPurgeTimer, stddsAuxPurgeTimer, tdlsFlushTimer, tdlsPurgeTimer, taisFlushTimer, taisPurgeTimer, tfmsFlushTimer, tfmsPurgeTimer, itwsHistoryTimer, flowTimer, ctlTimer, postOpsTimer, budgetTimer, csIndexTimer, eramSnapshotTimer, asdexSnapshotTimer, taisSnapshotTimer, sectorTrackerTimer, nexradRefreshTimer, aircraftSaveTimer /*, poFlushTimer, investigationFlushTimer */ };
 // Re-encode finished replay hours gzip → zstd (~10x smaller) so the replay budget reaches much further back.
 ReplayCompactor.Start(replayDir, app.Lifetime.ApplicationStopping);
 // Bundled STARS feed (stars/SwimReader.Server.exe in the desktop package). No-op elsewhere.
@@ -1535,8 +1735,12 @@ app.Lifetime.ApplicationStopping.Register(() => GracefulShutdown.Run(
    // publishes adaptation rarely, so what the 60s timer hasn't written yet may not come round
    // again for hours, and pointType reads null for that center until it does.
     ("tbfm adaptation", () => tbfm.SaveAdaptationIfDirty()),
-    ("replay recorders", () => { eramRecorder.Dispose(); asdex.DisposeRecorders(); tais.DisposeRecorders(); }
-), // 1.9s
+    ("flow outcomes", () => SaveFlowPending()),   // a few hundred KB
+    ("tmi advisories", () => tfms.Advisories.SaveIfDirty(cacheDir)),   // small; no-op when clean
+    ("ctl outcomes", () => ctlRecorder.SavePending(cacheDir)),   // tens of KB
+    ("post-ops legs", () => postOps.SavePending(cacheDir)),   // a few MB at most
+    ("replay recorders", () => { SwimServer.ReplayRecorder.DisposeAll(asdex.Recorders.Concat(tais.Recorders).Append(eramRecorder), TimeSpan.FromSeconds(2)); }
+), // all ~180 close in parallel and drain their queues (was 1.9s, one by one)
     ("flight cache", () => FlightCacheService.Save(flights, cacheDir, cacheJsonOpts, backfill: false)),
     // Last on purpose: measured at 5.0s, by far the most expensive step, and it already runs on
     // a 2-minute timer and no-ops when clean. Skipping it costs at most two minutes of last-seen
@@ -1584,6 +1788,7 @@ IncidentRoutes.Register(app, incidentArchive);
 replayServer.MapIncidentEndpoints(app, incidentsDir);
 AircraftRoutes.Register(app, aircraftDb);
 AirlineRoutes.Register(app, airlineResearch, airportDir, serverCtx.GetNasr);
+WsShareRoutes.Register(app, new WsShareStore(Path.Combine(Directory.GetCurrentDirectory(), "ws-shares")));
 
 await solaceReady.Task;
 
@@ -1740,7 +1945,7 @@ void ProcessFlight(XElement flight, string rawXml)
     if (fstat is not null)
     {
         var s = fstat.Attribute("fdpsFlightStatus")?.Value;
-        if (!string.IsNullOrEmpty(s)) state.FlightStatus = s;
+        if (!string.IsNullOrEmpty(s)) DroppedStatus.OnStatus(state, s, DateTime.UtcNow);
     }
 
     // operator — <operator><operatingOrganization><organization name="FLEXJET"/>
@@ -2015,6 +2220,7 @@ void ProcessFlight(XElement flight, string rawXml)
                         if (dlat > 0.0001 || dlon > 0.0001)
                             state.AddPosition(state.Latitude.Value, state.Longitude.Value, GetHistSym(state));
                     }
+                    state.AccumulateFlown(lat, lon);
                     state.Latitude = lat;
                     state.Longitude = lon;
                     state.LastPositionTime = DateTime.UtcNow;
@@ -2209,7 +2415,7 @@ void ProcessFlight(XElement flight, string rawXml)
         var wake = acft.Attribute("wakeTurbulence")?.Value;
         if (!string.IsNullOrEmpty(wake)) state.WakeCategory = wake;
         var modeS = acft.Attribute("aircraftAddress")?.Value;
-        if (!string.IsNullOrEmpty(modeS)) state.ModeSCode = modeS;
+        if (!string.IsNullOrEmpty(modeS)) ModeSAddress.Report(state, modeS);
         var equip = acft.Attribute("equipmentQualifier")?.Value;
         if (!string.IsNullOrEmpty(equip)) state.EquipmentQualifier = equip;
         var perf = acft.Attribute("aircraftPerformance")?.Value;
@@ -2356,7 +2562,7 @@ void ProcessFlight(XElement flight, string rawXml)
             var hex = val.TrimStart('-').Trim();
             if (hex.Length is >= 5 and <= 6
                 && hex.All(c => char.IsAsciiHexDigit(c)))
-                state.ModeSCode = hex.ToUpperInvariant().PadLeft(6, '0');
+                ModeSAddress.Report(state, hex.PadLeft(6, '0'));
         }
     }
 

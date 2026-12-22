@@ -4,6 +4,7 @@ namespace SwimServer;
 /// Miscellaneous endpoints that don't fit a feature group:
 ///   - /api/nexrad/tile  (NEXRAD tile proxy through ctx.NexradHttp so canvas pixel manipulation works without CORS)
 ///   - /api/metar/{station}, /api/metars?ids=  (live METARs from aviationweather.gov; batch is cached)
+///   - /api/taf/{station}  (live TAF from aviationweather.gov)
 ///   - /api/kml + /api/kml/{name}  (KML overlay file listing/serving from repo root)
 /// </summary>
 static class MiscRoutes
@@ -96,6 +97,23 @@ static class MiscRoutes
             catch { return Results.StatusCode(502); }
         });
 
+        // Live TAF fetch (the second half of the TSD's WX Report, TSD-C RM 5-140)
+        app.MapGet("/api/taf/{station}", async (string station) =>
+        {
+            station = station.ToUpperInvariant();
+            if (station.Length == 3) station = "K" + station;
+            using var http = new HttpClient { Timeout = TimeSpan.FromSeconds(10) };
+            try
+            {
+                var resp = await http.GetAsync($"https://aviationweather.gov/api/data/taf?ids={Uri.EscapeDataString(station)}");
+                if (!resp.IsSuccessStatusCode) return Results.StatusCode((int)resp.StatusCode);
+                var text = (await resp.Content.ReadAsStringAsync()).Trim();
+                if (string.IsNullOrEmpty(text)) return Results.NotFound();
+                return Results.Text(text);
+            }
+            catch { return Results.StatusCode(502); }
+        });
+
         // KML overlay files served from repo root (gitignored, see CLAUDE.md)
         app.MapGet("/api/kml", () =>
         {
@@ -121,6 +139,28 @@ static class MiscRoutes
         // another 401 dialog, so the feature isn't discoverable by probing.
         app.MapGet("/login", LoginHandler);
         app.MapGet("/api/login", LoginHandler);
+
+        // The desktop's login screen (desktop/desktop.js) signs in with a form, not the browser's
+        // Basic dialog: { user, pass } as JSON, the same check and the same cookies as /login.
+        // A wrong password answers 401 with no WWW-Authenticate, so no browser dialog appears.
+        app.MapPost("/api/session", async (HttpContext http) =>
+        {
+            string? u = null, p = null;
+            try
+            {
+                using var doc = await System.Text.Json.JsonDocument.ParseAsync(http.Request.Body);
+                if (doc.RootElement.TryGetProperty("user", out var ju)) u = ju.GetString();
+                if (doc.RootElement.TryGetProperty("pass", out var jp)) p = jp.GetString();
+            }
+            catch { /* not JSON: treated as no credentials */ }
+            if (string.IsNullOrEmpty(LaddService.BypassKey) || !LaddService.ValidateReveal(u, p))
+            {
+                await Task.Delay(750);   // slows guessing; a real sign-in never waits
+                return Results.Json(new { ok = false }, statusCode: 401);
+            }
+            SetSignedIn(http);
+            return Results.Json(new { ok = true });
+        });
 
         app.MapPost("/api/logout", (HttpContext http) =>
         {
@@ -160,6 +200,12 @@ static class MiscRoutes
             return;
         }
 
+        SetSignedIn(http);
+        http.Response.Redirect(back);
+    }
+
+    private static void SetSignedIn(HttpContext http)
+    {
         var secure = http.Request.IsHttps;
         http.Response.Cookies.Append("laddKey", LaddService.BypassKey!, new CookieOptions
         {
@@ -172,6 +218,5 @@ static class MiscRoutes
             HttpOnly = false, Secure = secure, SameSite = SameSiteMode.Lax,
             Expires = DateTimeOffset.UtcNow.AddDays(30), Path = "/",
         });
-        http.Response.Redirect(back);
     }
 }

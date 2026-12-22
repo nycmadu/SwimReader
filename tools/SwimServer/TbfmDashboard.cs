@@ -48,7 +48,7 @@ partial class TbfmBridge
     private sealed class MeteredFlight
     {
         public string Aid = "", Apt = "";
-        public string? Dep, Type, Status, Beacon, TrackedBy, Route, CruiseAlt;
+        public string? Dep, Type, Status, Beacon, TrackedBy, Route, CruiseAlt, Engine;
         public List<TbfmFlight> Chain = new();
         /// <summary>The one record carrying a runway STA. Verified live: never more than one.</summary>
         public TbfmFlight? Terminal;
@@ -113,6 +113,7 @@ partial class TbfmBridge
                 m.Dep ??= f.Departure; m.Type ??= Fl(f, "typ"); m.Status ??= Fl(f, "acs");
                 m.Beacon ??= Fl(f, "bcn"); m.TrackedBy ??= Fl(f, "tds");
                 m.Route ??= Fl(f, "a10"); m.CruiseAlt ??= Fl(f, "ara");
+                m.Engine ??= Fl(f, "eng");
             }
             foreach (var f in m.Chain)
             {
@@ -284,6 +285,59 @@ partial class TbfmBridge
             Arcs: next?.Arcs ?? term?.Arcs);
     }
 
+    // ── Outcome recorder ─────────────────────────────────────────────────────
+
+    /// <summary>
+    /// Every live metered flight reduced to a <see cref="FlowSample"/>, for
+    /// <see cref="FlowOutcomeRecorder"/>. Same grouping, liveness (LADD and landed dropped) and
+    /// chain-maximum rule as the board, so the recorded hold is the number the board showed.
+    /// </summary>
+    internal List<FlowSample> OutcomeSamples(DateTime now)
+    {
+        var list = new List<FlowSample>();
+        foreach (var m in GroupFlights(now))
+        {
+            var links = new List<(string, double?)>(m.Chain.Count);
+            TbfmFlight? hold = null;
+            double? holdD = null;
+            foreach (var f in m.Chain)
+            {
+                var d = DelayOf(f.StaMeterFix, f.EtaMeterFix);
+                links.Add((CenterOf(f.Source) ?? "", d));
+                if (d.HasValue && (!holdD.HasValue || d > holdD)) { holdD = d; hold = f; }
+            }
+            var t = m.Terminal;
+            // The terminal link names the real TRACON, runway and config; upstream links say EDC.
+            string? FromChain(Func<TbfmFlight, string?> get)
+            {
+                if (t != null && get(t) is { Length: > 0 } v) return v;
+                string? found = null;
+                foreach (var f in m.Chain) if (get(f) is { Length: > 0 } x) found = x;
+                return found;
+            }
+            var tra = FromChain(f => Mr(f, "tra") is { } x && x != "EDC" ? x : null);
+            list.Add(new FlowSample(
+                Aid: m.Aid, Apt: m.Apt, Dep: m.Dep, Type: TypeOnly(m.Type),
+                Cat: FromChain(f => Mr(f, "cat")), Tracon: tra,
+                Rwy: t?.Runway, Gate: FromChain(f => Mr(f, "gat")),
+                MeterFix: FromChain(f => f.MeterFix), Stream: FromChain(f => Mr(f, "scn")),
+                Cfg: FromChain(f => Mr(f, "cfg")),
+                DelayMin: m.DelayMin ?? m.RwyDelayMin,
+                HoldCtr: hold != null ? CenterOf(hold.Source) : t != null ? CenterOf(t.Source) : null,
+                HoldPoint: hold != null ? ScheduledPoint(hold) : null,
+                RwyDelayMin: m.RwyDelayMin,
+                Frozen: m.Frozen, Suspended: m.Suspended, Manual: m.Manual,
+                StaRwy: t?.StaRunway, EtaRwy: t?.EtaRunway,
+                Links: links,
+                StaMfx: t?.StaMeterFix, EtaMfx: t?.EtaMeterFix));
+        }
+        return list;
+    }
+
+    /// <summary>"B738/L" → B738, "H/B763/L" → B763: the first part longer than one character.</summary>
+    internal static string? TypeOnly(string? typ) =>
+        typ?.Split('/').FirstOrDefault(p => p.Length > 1) ?? typ;
+
     // ── Rates ────────────────────────────────────────────────────────────────
 
     /// <summary>
@@ -340,6 +394,11 @@ partial class TbfmBridge
                     tracon = l.Select(m => m.Terminal is { } t ? Mr(t, "tra") : null)
                               .FirstOrDefault(t => t != null && t != "EDC"),
                     aar = aar?.Rate, aarRestricted = aar?.Rate is { } v && v < UnrestrictedRate,
+                    aarEffective = aar?.EffectiveTime,
+                    // The runway configuration most of its schedules name (the TGUI's Airport
+                    // Configuration Summary lists it for each airport).
+                    cfg = l.Select(m => m.Terminal is { } t ? Mr(t, "cfg") : null).Where(c => c != null)
+                           .GroupBy(c => c!).OrderByDescending(x => x.Count()).Select(x => x.Key).FirstOrDefault(),
                     nextSta = l.Select(m => m.NextSta).Min(),
                 };
             })
@@ -498,7 +557,7 @@ partial class TbfmBridge
                 HoldMin: holdMin,
                 Rwy: m.Terminal?.Runway, StaRwy: m.Terminal?.StaRunway,
                 Centers: m.Chain.Count, Frozen: m.Frozen, Suspended: m.Suspended,
-                Ctr: ctr));
+                Ctr: ctr, Seq: SeqJson(f, now)));
         }
         return outp;
     }
@@ -507,6 +566,8 @@ partial class TbfmBridge
     {
         aid = m.Aid, apt = m.Apt, dep = m.Dep, type = m.Type, status = m.Status,
         beacon = m.Beacon, trackedBy = m.TrackedBy, cruiseAlt = m.CruiseAlt, route = m.Route,
+        // JET / TURBO_PROP / PISTON: the timeline's size symbol and its jet/prop freeze horizon.
+        eng = m.Engine,
         delayMin = m.DelayMin, rwyDelayMin = m.RwyDelayMin,
         frozen = m.Frozen, suspended = m.Suspended, manual = m.Manual,
         rwy = m.Terminal is { } t0 ? t0.Runway : null,
@@ -680,7 +741,28 @@ partial class TbfmBridge
         string? Rwy, DateTime? StaRwy, int Centers, bool Frozen, bool Suspended,
         // Which center owns the link above. Constant on a center map and the whole point
         // on an airport map, where consecutive rows belong to different ARTCCs.
-        string? Ctr = null);
+        string? Ctr = null,
+        // The PGUI's sequence list, data block and Flight Plan window fields for this link (see
+        // SeqJson). Raw TBFM leaves, null where the schedule has not carried them.
+        object? Seq = null);
+
+    /// <summary>
+    /// What the PGUI shows for one schedule beyond its point and times (TI 6480.10G ch. 3, and
+    /// the Flight Plan window of fig. A-22): gate, TRACON, stream class, CID, beacon, requested
+    /// altitude, engine class, the NAS route, and the outer arcs still ahead with their own
+    /// STA/ETA (the sequence list's OFN / O/STA / O/ETA columns).
+    /// </summary>
+    private object SeqJson(TbfmFlight f, DateTime now)
+    {
+        string? M(string k) => f.Mrp.TryGetValue(k, out var v) && !string.IsNullOrWhiteSpace(v) ? v : null;
+        string? F(string k) => f.Flt.TryGetValue(k, out var v) && !string.IsNullOrWhiteSpace(v) ? v : null;
+        return new
+        {
+            gate = M("gat"), tracon = M("tra"), stream = M("scn"), cfg = M("cfg"), cat = M("cat"),
+            meterFix = f.MeterFix, cid = f.Cid, bcn = F("bcn"), ara = F("ara"), eng = F("eng"),
+            route = F("a10"), arcs = ArcsJson(f, now),
+        };
+    }
 
     /// <summary>
     /// Every flight this center is metering, with the link this center owns.
@@ -735,7 +817,7 @@ partial class TbfmBridge
                 HoldMin: holdMin,
                 Rwy: m.Terminal?.Runway, StaRwy: m.Terminal?.StaRunway,
                 Centers: m.Chain.Count, Frozen: m.Frozen, Suspended: m.Suspended,
-                Ctr: ctr));
+                Ctr: ctr, Seq: SeqJson(f, now)));
         }
         return out_;
     }

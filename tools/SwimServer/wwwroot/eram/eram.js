@@ -49,10 +49,8 @@ const flightHistory = new Map();
 let MAX_HISTORY = 5;
 let TRACK_COLOR = '#cccc44';  // dynamic, updated by FDB brightness slider
 let PR_HIST_COLOR = '#cccc44';  // dynamic, updated by PR HIST brightness slider
-let UNP_TGT_COLOR = '#cccc44';  // dynamic, updated by UNP TGT brightness slider
 let UNP_HIST_COLOR = '#cccc44';  // dynamic, updated by UNP HIST brightness slider
 const EMRG_COLOR = '#ff4444';
-const MAP_COLOR = '#555555';
 const RENDER_INTERVAL = 2000;  // render repaint interval (ms)
 const SCAN_INTERVAL = 12000;   // SFDPS update cadence (used for history decay cutoff)
 const SETTINGS_VERSION = 3;    // Increment when pushing breaking changes to reset user settings to defaults once
@@ -92,7 +90,9 @@ let autoOffset = false;
 const autoDbPositions = new Map();     // gufi → auto-assigned numpad position
 const autoDbMovedAt = new Map();       // gufi → ms of last auto move (thrash guard)
 const AUTO_OFF_HOLD_MS = 10000;        // min time a block stays put once placed
-const AUTO_OFF_PAD = 3;                // px of clearance required around a block
+// Clearance around a block: set each pass by SwimAutoOffset.pad from the zoom and how much of
+// the screen the blocks cover (shared/auto-offset.js).
+let AUTO_OFF_PAD = 3;
 const AUTO_OFF_MAX = 250;              // give up above this many on-screen FDBs
 // Numpad octant → unit vector in screen space (x right, y down).
 const OCTANT_VEC = {
@@ -104,10 +104,12 @@ let showHistory = true;
 let vectorMinutes = 0;
 // showBoundaries removed — boundaries always on, controlled by brightness sliders
 let selectedGufi = null;
-let wsConnected = false;
 let msgRate = 0;
 let altFilterLow = 0;      // FL (hundreds of feet), 0 = no filter
 let altFilterHigh = 999;    // FL (hundreds of feet), 999 = no filter
+// LDB altitude limits (Altitude Limits Filter Menu, CRC; TI 6110.100 App. A "Altitude Limit - LDBs"):
+// an LDB outside them shows its target only. altFilterLow/High above are the Targets limits.
+let ldbLimLow = 0, ldbLimHigh = 999;
 let fontSize = 10;          // data block font size in px
 let ldbBrightness = 50;     // 0-100, opacity for LDB history symbols (data block brightness now controlled by PR/UNP TGT sliders)
 let scopeBckgrd = 0;        // 0-100, scope background brightness (BCKGRD). Default 0 = full black, matching real ERAM.
@@ -145,7 +147,24 @@ const driActive = new Map();       // gufi → 'J' (standard 5nm) or 'T' (reduce
 const dwellLocked = new Set();     // GUFIs with persistent dwell emphasis (toggled via Field A click)
 const vciActive = new Set();       // GUFIs with VCI (Visual Communications Indicator) toggled on
 let codeButtonPressed = false;     // momentary CODE button state — show squawk codes when true
-let speedButtonPressed = false;    // momentary SPEED button state — show speed instead of handoff when true
+let speedButtonPressed = false;    // momentary SPEED button state — ground speed in Field E of every FDB (TI 6110.100 4.3.4.2)
+let vriButtonPressed = false;      // momentary VRI button state — vertical rate after the reported altitude (4.3.5)
+let fdbLdrDefault = 1;             // FDB LDR: leader length for every FDB without its own (0-3, 4.14)
+let nonRvsmShow = true;            // NON-RVSM: coral box on the last character of Field B (4.12.1)
+let nonAdsbShow = false;           // NONADSB: coral A in the RDB for flights not ADS-B equipped (4.2.5)
+// Radar Filter toolbar (TI 6110.100 4.15, Table 4-6). SWIM carries no Beacon Code Selection List,
+// so PR LDB / UNP LDB treat every code as listed: with ALL LDBS off they bring back the paired
+// (flight plan) or unpaired LDBs. NON MODE-C off drops beacon targets with no Mode C.
+let rfAllLdbs = true, rfPrLdb = false, rfUnpLdb = false, rfNonModeC = true;
+let rdbFontSize = 0;               // FONT > RDB: 0 = follow the FDB font size
+let ldbFontSize = 0;               // FONT > LDB (TI 6110.100 4.17): 0 = follow the FDB font size
+let line4FontOff = 0;              // FONT > LINE 4: px relative to the FDB font (CRC shows "=")
+let toolbarFontPx = 10;            // FONT > TOOLBAR: toolbar button label size (App. A-2)
+function ldbLineH() { return (ldbFontSize || fontSize) * 1.25; }
+function dbLineH(dbEl) { return dbEl && dbEl.classList.contains('ldb') ? ldbLineH() : LINE_H; }
+function ldbInLimits(f) { return EramTb.inLimit(f.reportedAltitude, ldbLimLow, ldbLimHigh); }
+const eldbSet = new Set();         // GUFIs whose LDB is in Enhanced format (click the altitude field, 4.4)
+const holdingNow = new Map();      // 'CALLSIGN|DEST' -> hold info, from the server's radar hold detection
 const activeTearoffs = new Map();  // btnKey → { floatingEl, buttonClone } — toolbar tearoff state
 const activeFloatingMenus = new Map(); // btnKey → { floatingMenuEl, anchorEl } — floating menu state
 let tearoffDeleteMode = false;  // when true, left-click marks for deletion, middle-click deletes
@@ -194,12 +213,12 @@ const pointoutBlocked = new Set();  // GUFIs that had a point-out — FLID toggl
 let pointoutMenuGufi = null;       // GUFI of flight whose point-out menu is open
 
 // Altimeter settings state
-const altimeterStations = new Map();  // station → { airport, code, altimeter, time, updatedAt }
+const altimeterStations = new Map();  // station → metarEntry(): { metar, parsed, time, altimeter }
 let altimeterMenuOpen = false;
 let altimeterSelectedStation = null;  // currently selected station for deletion
 
 // Weather report state
-const weatherStations = new Map();  // station → { airport, metar, time, updatedAt }
+const weatherStations = new Map();  // station → metarEntry(): { metar, parsed, time, altimeter }
 let weatherMenuOpen = false;
 let weatherSelectedStation = null;  // currently selected station for deletion
 
@@ -209,6 +228,7 @@ let crrSelectedGroup = null;
 let crrColor = '#00D000';
 let crrColorSelectorOpen = false;
 let crrRdbEnabled = false;
+let crrFixShow = false;     // ATC TOOLS > CRR FIX: draw each CRR group's fix on the scope
 let crrRdbOffset = 3;  // 0=right, 1=left, 2=above-left, 3=bottom-left (cycles with Ctrl+Shift+O)
 
 // ── TBFM metering RDBs (STA RDB / DELAY RDB / DELAY FORMAT) ──
@@ -227,10 +247,30 @@ let staRdbEnabled = false;
 let delayRdbEnabled = false;
 let delayFormatMinutes = false;
 let tbfmByCallsign = new Map(); // callsign -> [records], one per ARTCC metering the flight
+// Flights the server's radar hold detection (ArrivalWatch) has in a hold now. Drives the H
+// position symbol (TI 6110.100 4.5.2) and the HOLD LIST. Polled every 30 s; a hold is minutes long.
+const HOLD_POLL_MS = 30000;
+async function pollHolding() {
+    if (REPLAY_PAGE) return;   // live only: replay has no hold history
+    try {
+        const r = await fetch('/api/arrivals/holding');
+        if (!r.ok) return;
+        const list = await r.json();
+        const next = new Map();
+        for (const h of list) next.set(`${h.cs}|${h.apt}`, h);
+        const changed = next.size !== holdingNow.size || [...next.keys()].some(k => !holdingNow.has(k));
+        holdingNow.clear();
+        for (const [k, v] of next) holdingNow.set(k, v);
+        if (changed) invalidateAllMarkers();
+    } catch { /* keep the last answer */ }
+}
+setTimeout(pollHolding, 3000);
+SwimLive.every(pollHolding, HOLD_POLL_MS);
+
 const TBFM_POLL_MS = 15000;
 
 async function pollTbfm() {
-    if (!(staRdbEnabled || delayRdbEnabled) || replayActive || INCIDENT_ID) {
+    if (!(staRdbEnabled || delayRdbEnabled || window.EramViews?.wantsTbfm?.()) || replayActive || INCIDENT_ID) {
         if (tbfmByCallsign.size) {
             tbfmByCallsign = new Map();
             invalidateAllMarkers();
@@ -252,7 +292,7 @@ async function pollTbfm() {
         tbfmByCallsign = byCs;
     } catch { /* keep the last good set */ }
 }
-setInterval(pollTbfm, TBFM_POLL_MS);
+SwimLive.every(pollTbfm, TBFM_POLL_MS);
 setTimeout(pollTbfm, 1500);  // a toggle persisted ON shouldn't wait a full poll period
 
 // The TBFM record THIS scope's controller would see. A flight carries one record per ARTCC metering
@@ -398,40 +438,10 @@ function closePointoutMenu() {
     document.getElementById('po-menu').style.display = 'none';
 }
 
-function getAltimeterObsAgeMinutes(updatedAt) {
-    if (!updatedAt) return null;
-    try {
-        const obsTime = new Date(updatedAt);
-        const now = new Date();
-        const ageMs = now - obsTime;
-        return Math.floor(ageMs / 1000 / 60);  // age in minutes
-    } catch {
-        return null;
-    }
-}
-
-function formatAltimeterValue(altimStr) {
-    // Input: "29.89" or "30.12" etc.
-    // Output: "989" (remove 2 and decimal) or "012" (remove 3 and decimal)
-    // Returns 3 digits without first digit and decimal point
-    if (!altimStr || altimStr === 'N/A') return null;
-
-    const clean = altimStr.replace(/[^\d]/g, '');  // Remove non-digits
-    if (clean.length < 3) return null;
-
-    // Remove first digit, keep last 3 digits (the decimal part without point)
-    return clean.substring(1);  // e.g., "2989" → "989", "3012" → "012"
-}
-
-function isAltimeterBelowStandard(altimStr) {
-    // Standard is 29.92 inHg
-    if (!altimStr || altimStr === 'N/A') return false;
-    try {
-        const val = parseFloat(altimStr);
-        return val < 29.92;
-    } catch {
-        return false;
-    }
+// Age, altimeter digits and below-standard all come from the parsed report (shared/metar.js),
+// so the 65 and 120 minute rules count from the observation, not from when we fetched it.
+function metarEntry(m) {
+    return { metar: m.raw, parsed: m, time: m.t || '????', altimeter: m.inHg || 'N/A' };
 }
 
 function updateAltimeterMenuBody() {
@@ -443,7 +453,7 @@ function updateAltimeterMenuBody() {
     let html = '';
     for (const [station, data] of altimeterStations) {
         const timeStr = (data.time || '????Z').padEnd(6);
-        const ageMin = getAltimeterObsAgeMinutes(data.updatedAt);
+        const ageMin = SwimMetar.ageMin(data.parsed);
 
         // Determine altimeter display and styling
         let altimHtml;
@@ -455,9 +465,9 @@ function updateAltimeterMenuBody() {
             altimHtml = '<span class="altim-value-digits">-M-</span>';
         } else {
             // Format as 3-digit code (e.g., "989" for 29.89)
-            const formatted = formatAltimeterValue(data.altimeter);
+            const formatted = data.parsed.alt;
             if (formatted) {
-                const belowStandard = isAltimeterBelowStandard(data.altimeter);
+                const belowStandard = data.parsed.below;
                 const underlineClass = belowStandard ? 'below-standard' : '';
                 altimHtml = `<span class="altim-value-digits ${underlineClass}">${formatted}</span>`;
             } else {
@@ -502,29 +512,11 @@ let altimeterUpdateInterval = null;
 let altimeterRefreshInterval = null;
 
 async function refreshAllAltimeterStations() {
-    for (const station of altimeterStations.keys()) {
-        try {
-            const resp = await fetch(`/api/metar/${encodeURIComponent(station)}`);
-            if (!resp.ok) continue;
-            const metarText = (await resp.text()).trim();
-            if (!metarText) continue;
-
-            // Parse altimeter and time from METAR
-            const altimValue = extractAltimeterFromMetar(metarText);
-            const obsTime = extractTimeFromMetar(metarText);
-
-            // Update the station data
-            altimeterStations.set(station, {
-                airport: station,
-                code: '?',
-                altimeter: altimValue || 'N/A',
-                time: obsTime,
-                updatedAt: new Date().toISOString(),
-                metar: metarText
-            });
-        } catch (e) {
-            console.warn('[ALTIM] Refresh error for', station, ':', e);
-        }
+    try {
+        const got = await SwimMetar.fetchMany([...altimeterStations.keys()]);
+        for (const [station, m] of got) altimeterStations.set(station, metarEntry(m));
+    } catch (e) {
+        console.warn('[ALTIM] Refresh error:', e);
     }
     if (altimeterMenuOpen) updateAltimeterMenuBody();
 }
@@ -620,33 +612,16 @@ async function addAltimeterStation(station) {
     }
 
     try {
-        const resp = await fetch(`/api/metar/${encodeURIComponent(stationCode)}`);
-        if (!resp.ok) {
+        const m = (await SwimMetar.fetchMany([stationCode])).get(stationCode);
+        if (!m) {
             return { feedback: [{ type: 'err', text: `NO METAR FOR ${stationCode}` }] };
         }
-        const metarText = (await resp.text()).trim();
-        if (!metarText) {
-            return { feedback: [{ type: 'err', text: `NO METAR FOR ${stationCode}` }] };
-        }
-
-        // Parse altimeter and time from METAR
-        const altimValue = extractAltimeterFromMetar(metarText);
-        const obsTime = extractTimeFromMetar(metarText);
-
-        altimeterStations.set(stationCode, {
-            airport: stationCode,
-            code: '?',
-            altimeter: altimValue || 'N/A',
-            time: obsTime,
-            updatedAt: new Date().toISOString(),
-            metar: metarText
-        });
-
+        altimeterStations.set(stationCode, metarEntry(m));
         updateAltimeterMenuBody();
         return { feedback: [
             { type: 'ok', text: 'ACCEPT' },
             { type: 'info', text: `ALTIMETER ${stationCode}` },
-            { type: 'info', text: `${altimValue || 'N/A'}` }
+            { type: 'info', text: `${m.inHg || 'N/A'}` }
         ]};
     } catch (e) {
         console.warn('[ALTIM] Error:', e);
@@ -655,61 +630,7 @@ async function addAltimeterStation(station) {
 }
 
 // ── Weather Report Panel ──
-function getWeatherObsAgeMinutes(updatedAt) {
-    if (!updatedAt) return null;
-    try {
-        const now = new Date();
-        const obs = new Date(updatedAt);
-        return (now - obs) / (1000 * 60);
-    } catch {
-        return null;
-    }
-}
-
-function extractMetarFromDatis(datis) {
-    if (!datis) return null;
-    // DATIS format: "LAX ATIS INFO Y 0253Z. 24013KT 10SM BKN010 19/16 A2995..."
-    // Extract everything after the time and period (e.g., after "0253Z.")
-    const match = datis.match(/\d{4}Z\.\s*(.+)/);
-    if (match) {
-        return match[1].trim();
-    }
-    return datis;
-}
-
-function extractTimeFromMetar(metar) {
-    if (!metar) return '????';
-    // METAR format: "DCA 121551Z..." or similar
-    // Extract time in format DDHHMMZ
-    const match = metar.match(/\s(\d{2})(\d{2})(\d{2})Z/);
-    if (match) {
-        return match[2] + match[3];  // Return HHMM
-    }
-    return '????';
-}
-
-function extractAltimeterFromMetar(metar) {
-    if (!metar) return null;
-    // METAR format: "... A2995 ..." or "... A3012 ..."
-    const match = metar.match(/\bA(\d{4})\b/);
-    if (match) {
-        const raw = match[1];
-        return raw.substring(0, 2) + '.' + raw.substring(2);
-    }
-    return null;
-}
-
-function cleanMetarText(metar) {
-    if (!metar) return '';
-    // Remove "METAR " prefix if present
-    let text = metar.replace(/^METAR\s+/, '');
-    // Remove station ID at the beginning (4 characters followed by space)
-    text = text.replace(/^[A-Z]{4}\s+/, '');
-    // Remove the observation time (DDHHMMZ) — it's already shown in its
-    // own column per CRC ERAM Fig. 17, so keeping it inline duplicates.
-    text = text.replace(/^\d{6}Z\s+/, '');
-    return text.trim();
-}
+// METAR reading and fetching live in shared/metar.js (window.SwimMetar), shared with the EDST.
 
 function updateWeatherMenuBody() {
     const body = document.getElementById('wx-menu-body');
@@ -722,10 +643,10 @@ function updateWeatherMenuBody() {
     }
     body.style.display = 'block';
     let html = '';
-    const escHtml = (s) => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+    const escHtml = SwimUtil.esc;
     for (const [station, data] of weatherStations) {
         const timeStr = data.time || '????';
-        const ageMin = getWeatherObsAgeMinutes(data.updatedAt);
+        const ageMin = SwimMetar.ageMin(data.parsed);
         const staleClass = ageMin !== null && ageMin > 65 ? 'stale' : '';
 
         // METAR body — per CRC ERAM Fig. 17, the station ID + observation
@@ -738,7 +659,8 @@ function updateWeatherMenuBody() {
             metarText = '-M-';
             metarClass += ' missing';
         } else {
-            metarText = cleanMetarText(data.metar);
+            // Station and observation time have their own columns (CRC ERAM Fig. 17).
+            metarText = data.parsed.body;
         }
 
         const isSelected = weatherSelectedStation === station;
@@ -773,26 +695,11 @@ let weatherUpdateInterval = null;
 let weatherRefreshInterval = null;
 
 async function refreshAllWeatherStations() {
-    for (const station of weatherStations.keys()) {
-        try {
-            const resp = await fetch(`/api/metar/${encodeURIComponent(station)}`);
-            if (!resp.ok) continue;
-            const metarText = (await resp.text()).trim();
-            if (!metarText) continue;
-
-            // Extract time from METAR
-            const obsTime = extractTimeFromMetar(metarText);
-
-            // Update the station data
-            weatherStations.set(station, {
-                airport: station,
-                metar: metarText,
-                time: obsTime,
-                updatedAt: new Date().toISOString()
-            });
-        } catch (e) {
-            console.warn('[WX] Refresh error for', station, ':', e);
-        }
+    try {
+        const got = await SwimMetar.fetchMany([...weatherStations.keys()]);
+        for (const [station, m] of got) weatherStations.set(station, metarEntry(m));
+    } catch (e) {
+        console.warn('[WX] Refresh error:', e);
     }
     if (weatherMenuOpen) updateWeatherMenuBody();
 }
@@ -888,30 +795,16 @@ async function addWeatherStation(station) {
     }
 
     try {
-        const resp = await fetch(`/api/metar/${encodeURIComponent(stationCode)}`);
-        if (!resp.ok) {
+        const m = (await SwimMetar.fetchMany([stationCode])).get(stationCode);
+        if (!m) {
             return { feedback: [{ type: 'err', text: `NO METAR FOR ${stationCode}` }] };
         }
-        const metarText = (await resp.text()).trim();
-        if (!metarText) {
-            return { feedback: [{ type: 'err', text: `NO METAR FOR ${stationCode}` }] };
-        }
-
-        // Extract time from METAR
-        const obsTime = extractTimeFromMetar(metarText);
-
-        weatherStations.set(stationCode, {
-            airport: stationCode,
-            metar: metarText,
-            time: obsTime,
-            updatedAt: new Date().toISOString()
-        });
-
+        weatherStations.set(stationCode, metarEntry(m));
         updateWeatherMenuBody();
         return { feedback: [
             { type: 'ok', text: 'ACCEPT' },
             { type: 'info', text: `WEATHER ${stationCode}` },
-            { type: 'info', text: `${obsTime + 'Z'}` }
+            { type: 'info', text: `${(m.t || '????') + 'Z'}` }
         ]};
     } catch (e) {
         console.warn('[WX] Error:', e);
@@ -1037,12 +930,10 @@ function deleteCrrGroup(label, event) {
 }
 
 let crrGroupDeletePopupOpen = false;
-let crrGroupDeletePopupLabel = null;
 
 function openCrrGroupDeletePopup(label, event) {
     closeCrrGroupDeletePopup();
     crrGroupDeletePopupOpen = true;
-    crrGroupDeletePopupLabel = label;
 
     const group = crrGroups.get(label);
     const menu = document.getElementById('crr-group-delete-popup');
@@ -1064,7 +955,6 @@ function openCrrGroupDeletePopup(label, event) {
 
 function closeCrrGroupDeletePopup() {
     crrGroupDeletePopupOpen = false;
-    crrGroupDeletePopupLabel = null;
     const menu = document.getElementById('crr-group-delete-popup');
     if (menu) menu.style.display = 'none';
 }
@@ -1085,14 +975,10 @@ function deleteCrrGroupAllAircraft(label, event) {
 }
 
 let crrAircraftDeletePopupOpen = false;
-let crrAircraftDeletePopupLabel = null;
-let crrAircraftDeletePopupGufi = null;
 
 function openCrrAircraftDeletePopup(label, gufi, callsign, event) {
     closeCrrAircraftDeletePopup();
     crrAircraftDeletePopupOpen = true;
-    crrAircraftDeletePopupLabel = label;
-    crrAircraftDeletePopupGufi = gufi;
 
     const menu = document.getElementById('crr-aircraft-delete-popup');
     const html = `<div class="crr-popup-option" onclick="deleteCrrAircraft('${label}', '${gufi}', event); event.stopPropagation();">Delete ${callsign}</div>`;
@@ -1105,8 +991,6 @@ function openCrrAircraftDeletePopup(label, gufi, callsign, event) {
 
 function closeCrrAircraftDeletePopup() {
     crrAircraftDeletePopupOpen = false;
-    crrAircraftDeletePopupLabel = null;
-    crrAircraftDeletePopupGufi = null;
     const menu = document.getElementById('crr-aircraft-delete-popup');
     if (menu) menu.style.display = 'none';
 }
@@ -1123,67 +1007,12 @@ function deleteCrrAircraft(label, gufi, event) {
     lastRenderTime = 0;  // Force immediate render
 }
 
-function addCrrGroup(label, lat, lon) {
-    if (crrGroups.has(label)) {
-        return { feedback: [{ type: 'err', text: `GROUP ${label} EXISTS` }] };
-    }
-    crrGroups.set(label, { lat, lon, aircraft: [] });
-    updateCrrMenuBody();
-    return { feedback: [
-        { type: 'ok', text: 'ACCEPT' },
-        { type: 'info', text: `CRR GROUP ${label}` }
-    ]};
-}
-
-function addAircraftToCrrGroup(label, flids) {
-    const group = crrGroups.get(label);
-    if (!group) {
-        return { feedback: [{ type: 'err', text: `GROUP ${label} NOT FOUND` }] };
-    }
-
-    for (const flid of flids) {
-        const flight = findFlight(flid);
-        if (!flight || !flight.latitude || !flight.longitude) {
-            return { feedback: [{ type: 'err', text: `${flid} NOT FOUND OR NO POS` }] };
-        }
-
-        const distance = calculateNmDistance(group.lat, group.lon, flight.latitude, flight.longitude);
-        const existing = group.aircraft.find(a => a.gufi === flight.gufi);
-        if (!existing) {
-            group.aircraft.push({
-                gufi: flight.gufi,
-                callsign: flight.callsign,
-                cid: getCid(flight),
-                distance: distance
-            });
-            // Invalidate marker to update RDB visibility
-            invalidateMarker(flight.gufi);
-        }
-    }
-
-    updateCrrMenuBody();
-    lastRenderTime = 0;  // Force immediate render
-    return { feedback: [
-        { type: 'ok', text: 'ACCEPT' },
-        { type: 'info', text: `CRR AC ADDED` }
-    ]};
-}
-
-function calculateNmDistance(lat1, lon1, lat2, lon2) {
-    const R = 3440.065;
-    const dLat = (lat2 - lat1) * Math.PI / 180;
-    const dLon = (lon2 - lon1) * Math.PI / 180;
-    const a = Math.sin(dLat/2) * Math.sin(dLat/2) +
-              Math.cos(lat1 * Math.PI / 180) * Math.cos(lat2 * Math.PI / 180) *
-              Math.sin(dLon/2) * Math.sin(dLon/2);
-    const c = 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1-a));
-    return R * c;
-}
+function calculateNmDistance(lat1, lon1, lat2, lon2) { return SwimGeo.distNm(lat1, lon1, lat2, lon2); }
 
 function getCrrRdbDistance(f) {
     // Find the closest CRR group this aircraft is in, return distance
     let minDistance = null;
-    for (const [label, group] of crrGroups) {
+    for (const [, group] of crrGroups) {
         for (const ac of group.aircraft) {
             if (ac.gufi === f.gufi) {
                 const distance = calculateNmDistance(group.lat, group.lon, f.latitude, f.longitude);
@@ -1198,7 +1027,7 @@ function getCrrRdbDistance(f) {
 
 // Update distances for all CRR groups
 function updateCrrDistances() {
-    for (const [label, group] of crrGroups) {
+    for (const [, group] of crrGroups) {
         for (const ac of group.aircraft) {
             const flight = flights.get(ac.gufi);
             if (flight && flight.latitude && flight.longitude) {
@@ -1254,36 +1083,15 @@ function isDedupHidden(gufi, f) {
     return myFacility && f.callsign && bestGufiByCallsign.get(f.callsign) !== gufi;
 }
 
-// Facility handoff codes — loaded from handoff-codes.json
-// Structure: { default: { FAC: code }, ZDC: { PCT: code }, ... }
-let handoffCodesConfig = { default: {} };
-
-async function loadHandoffCodes() {
-    try {
-        // /api/handoff-codes always re-reads the on-disk file (no static
-        // caching). Static /handoff-codes.json is also fine but can be
-        // cached by the browser / CDN, so this avoids edits in the
-        // landing-page HO CODES editor going stale across reloads.
-        const resp = await fetch('/api/handoff-codes', { cache: 'no-store' });
-        if (!resp.ok) return;
-        handoffCodesConfig = await resp.json();
-        console.log('[HO-Codes] Loaded', Object.keys(handoffCodesConfig.default || {}).length, 'default codes');
-    } catch (e) { console.warn('[HO-Codes]', e); }
-}
-loadHandoffCodes();
+// Facility handoff codes (handoff-codes.json, re-read on each page load) live in
+// shared/eram-codes.js, shared with the EDST.
+EramCodes.load();
 
 // Look up handoff code for a facility, respecting per-scope overrides
 function getHandoffCode(facility) {
-    // Per-scope override first (e.g. ZDC scope sees PCT as "E")
-    if (myFacility && handoffCodesConfig[myFacility]) {
-        const code = handoffCodesConfig[myFacility][facility];
-        if (code) return code;
-    }
-    // Default codes
-    const code = handoffCodesConfig.default?.[facility];
-    if (code) return code;
-    // Fallback: first character of facility ID
-    return facility.charAt(0);
+    // Per-scope override first (e.g. ZDC scope sees PCT as "E"), then the default,
+    // then the first character of the facility id.
+    return EramCodes.handoff(myFacility, facility) || facility.charAt(0);
 }
 
 // Destination airport single-letter codes — loaded from destination-codes.json
@@ -1395,6 +1203,11 @@ function drawSymbolGeometry(ctx, sym, cx, cy, color) {
         ctx.moveTo(cx - half * 0.707, cy + half * 0.707);
         ctx.lineTo(cx + half * 0.707, cy - half * 0.707);
         ctx.stroke();
+    } else if (sym === 'V') {
+        ctx.beginPath();
+        ctx.moveTo(cx - half * 0.45, cy - half * 0.8); ctx.lineTo(cx, cy + half * 0.8);
+        ctx.lineTo(cx + half * 0.45, cy - half * 0.8);
+        ctx.stroke();
     } else if (sym === '\u2022') {
         // Dot: filled circle
         ctx.beginPath();
@@ -1418,11 +1231,17 @@ function drawOverlay() {
     if (size.x === 0 || size.y === 0) return;
     const bounds = map.getBounds();
     const topLeft = map.containerPointToLayerPoint([0, 0]);
-    overlayCanvas.width = size.x;
-    overlayCanvas.height = size.y;
+    // Backing store at device pixels (Windows display scaling, high-DPI) so canvas text and
+    // symbols are as sharp as the DOM data blocks; drawing stays in CSS pixels.
+    const dpr = window.devicePixelRatio || 1;
+    overlayCanvas.width = Math.round(size.x * dpr);
+    overlayCanvas.height = Math.round(size.y * dpr);
+    overlayCanvas.style.width = size.x + 'px';
+    overlayCanvas.style.height = size.y + 'px';
     L.DomUtil.setPosition(overlayCanvas, topLeft);
 
     const ctx = overlayCanvas.getContext('2d');
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
 
     // ── History symbols (dimmer target symbols — drawn as geometry, not font) ──
     if (showHistory && !tmuMode) {
@@ -1473,6 +1292,7 @@ function drawOverlay() {
             if (!bounds.contains(vll)) continue;
 
             const color = isEmergency(f) ? EMRG_COLOR : TRACK_COLOR;
+            ctx.globalAlpha = stcaClassed.has(gufi) && stcaDimPhase() ? 0.4 : 1.0;
 
             const dLat = f.trackVelocityY * vectorMinutes / 3600;
             const dLon = f.trackVelocityX * vectorMinutes / (3600 * Math.cos(vll[0] * Math.PI / 180));
@@ -1486,6 +1306,7 @@ function drawOverlay() {
             ctx.lineTo(endPt.x - topLeft.x, endPt.y - topLeft.y);
             ctx.stroke();
         }
+        ctx.globalAlpha = 1.0;
     }
 
     // ── DRI halos (QP command — 5nm standard or 3nm reduced) ──
@@ -1535,7 +1356,7 @@ function drawOverlay() {
         ctx.strokeStyle = aptCol;
         ctx.fillStyle = aptCol;
         ctx.lineWidth = 1;
-        ctx.font = `${Math.round(fontSize * 0.75)}px 'ERAM', Consolas, monospace`;
+        ctx.font = `${Math.round(fontSize * 0.75)}px ${eramFontStack()}`;
         ctx.textBaseline = 'top';
         ctx.textAlign = 'left';
         ctx.globalAlpha = nasrBrightness.airports / 100;
@@ -1605,6 +1426,26 @@ function drawOverlay() {
         ctx.globalAlpha = 1;
     }
 
+    // ── CRR fixes (ATC TOOLS > CRR FIX) — the group's label at its fix, in the group's color.
+    // The manual does not show the symbol; a small triangle plus the label is ours.
+    if (crrFixShow && crrGroups.size > 0) {
+        const tri = Math.max(3, Math.round(fontSize * 0.35));
+        ctx.lineWidth = 1;
+        for (const [label, group] of crrGroups) {
+            if (!bounds.contains([group.lat, group.lon])) continue;
+            const pt = map.latLngToLayerPoint([group.lat, group.lon]);
+            const x = pt.x - topLeft.x, y = pt.y - topLeft.y;
+            const color = group.color || crrColor;
+            ctx.globalAlpha = 1;
+            ctx.strokeStyle = color;
+            ctx.beginPath();
+            ctx.moveTo(x, y - tri); ctx.lineTo(x + tri, y + tri); ctx.lineTo(x - tri, y + tri); ctx.closePath();
+            ctx.stroke();
+            ctx.fillStyle = color;
+            ctx.fillText(label, x, y + tri + LINE_H);
+        }
+    }
+
     // ── .FIND highlight — blinking yellow square (full ↔ half bright) ──
     if (findMarker && bounds.contains([findMarker.lat, findMarker.lon])) {
         const blinkPhase = Math.floor(performance.now() / 500) % 2 === 0;
@@ -1629,10 +1470,27 @@ function drawOverlay() {
 // just reprojects and redraws — the canvas is never cleared mid-zoom, so the overlay elements
 // (history dots, velocity vectors/PTL, range rings) track the targets without popping in/out.
 let _overlayRafPending = false;
-map.on('move zoom viewreset resize', () => {
+// A drag pan moves the marker pane and the overlay canvas with it, so nothing needs redrawing
+// while the hand is on the map. Forcing the full marker pass (doRender, 55-95 ms with a busy
+// facility) on every 'move' event is what made dragging lag; now the overlay is redrawn at most
+// every 150 ms during a pan (to fill the uncovered edge), and markers once the pan ends.
+let _panOverlayLast = 0;
+// movestart..moveend covers the drag, its inertia glide and programmatic pans alike.
+let _mapMoving = false, _mapMovedAt = 0;
+// The time guard keeps a lost moveend from holding the repaint for good.
+function mapPanning() { return _mapMoving && performance.now() - _mapMovedAt < 1000; }
+map.on('movestart move', () => { _mapMoving = true; _mapMovedAt = performance.now(); });
+map.on('moveend', () => { _mapMoving = false; lastRenderTime = 0; });
+map.on('move zoom viewreset resize', (ev) => {
     closePointoutMenu();
     closeFieldMenu();
-    lastRenderTime = 0;  // Force immediate marker update so data blocks appear with history symbols
+    if (ev.type === 'move') {
+        const t = performance.now();
+        if (t - _panOverlayLast < 150) return;
+        _panOverlayLast = t;
+    } else {
+        lastRenderTime = 0;  // Force immediate marker update so data blocks appear with history symbols
+    }
     if (!_overlayRafPending) {
         _overlayRafPending = true;
         requestAnimationFrame(() => {
@@ -1697,7 +1555,6 @@ const shapesForCat = (artcc, cat) => sectorShapes.filter(s =>
 const boundaryLayers = {};        // keyed by 'ARTCC:category'
 let activeBoundaryArtcc = '';
 const BOUNDARY_CATS = ['Ultra High', 'High Altitude', 'Low Altitude', 'Approach Control'];
-const BOUNDARY_CAT_LABELS = { 'Ultra High': 'UHI', 'High Altitude': 'HI', 'Low Altitude': 'LO', 'Approach Control': 'APP' };
 const BOUNDARY_CAT_SLIDER = { 'Ultra High': 'rng-bnd-uhi', 'High Altitude': 'rng-bnd-hi', 'Low Altitude': 'rng-bnd-lo', 'Approach Control': 'rng-bnd-app' };
 const BOUNDARY_CAT_LABEL = { 'Ultra High': 'lbl-bnd-uhi', 'High Altitude': 'lbl-bnd-hi', 'Low Altitude': 'lbl-bnd-lo', 'Approach Control': 'lbl-bnd-app' };
 let boundaryBrightness = { 'Ultra High': 60, 'High Altitude': 60, 'Low Altitude': 0, 'Approach Control': 0 };
@@ -2209,7 +2066,7 @@ document.getElementById('rng-proc').addEventListener('input', function () {
     nasrBrightness.proc = parseInt(this.value);
     document.getElementById('lbl-proc').textContent = nasrBrightness.proc;
     const col = nasrColor(nasrBrightness.proc);
-    for (const [key, entry] of activeProcedures) {
+    for (const [, entry] of activeProcedures) {
         if (nasrBrightness.proc <= 0) {
             if (map.hasLayer(entry.layer)) map.removeLayer(entry.layer);
         } else {
@@ -2221,7 +2078,7 @@ document.getElementById('rng-proc').addEventListener('input', function () {
 });
 
 function clearProcOverlay() {
-    for (const [key, entry] of activeProcedures) {
+    for (const [, entry] of activeProcedures) {
         if (map.hasLayer(entry.layer)) map.removeLayer(entry.layer);
     }
     activeProcedures.clear();
@@ -2339,6 +2196,7 @@ function classifyNwsPixel(r, g, b, a) {
 function remapTile(ctx, level) {
     const imageData = ctx.getImageData(0, 0, 256, 256);
     const d = imageData.data;
+    let any = false;
     for (let i = 0; i < d.length; i += 4) {
         const cat = classifyNwsPixel(d[i], d[i + 1], d[i + 2], d[i + 3]);
         if (cat === 0) { d[i + 3] = 0; continue; }
@@ -2362,8 +2220,64 @@ function remapTile(ctx, level) {
             d[i] = 0; d[i + 1] = 204; d[i + 2] = 255;
         }
         d[i + 3] = 255;
+        any = true;
     }
-    ctx.putImageData(imageData, 0, 0);
+    if (any) ctx.putImageData(imageData, 0, 0);
+    else ctx.clearRect(0, 0, 256, 256);
+    return any;
+}
+
+// ── Recolor work off the critical path ───────────────────────────────────────────────────
+// remapTile reads back and rewrites 65,536 pixels: ~5 ms a tile. A zoom on a full-screen scope
+// asks for ~120 tiles at once, and doing them all inside createTile froze the page for 0.6-0.8 s
+// (measured live, 2026-12-21). Now (1) each recolored tile is cached, so a tile the prefetch
+// already did is one drawImage, and (2) the recolor itself runs in 8 ms slices between frames,
+// visible tiles first, prefetch after. Leaflet keeps the previous zoom's tiles up until the new
+// ones report done, so a tile finishing a frame later never shows a hole. Empty tiles (most of
+// the map) are cached as EMPTY and cost no memory.
+const WX_EMPTY = 'empty';
+const _wxRemapCache = new Map();   // `${gen}|${level}|${key}` -> canvas | WX_EMPTY
+const WX_REMAP_MAX = 600;          // entries; only tiles with weather hold a 256 KB canvas
+function wxRemapGet(key) {
+    const e = _wxRemapCache.get(key);
+    if (e !== undefined) { _wxRemapCache.delete(key); _wxRemapCache.set(key, e); }   // LRU touch
+    return e;
+}
+function wxRemapPut(key, v) {
+    _wxRemapCache.set(key, v);
+    while (_wxRemapCache.size > WX_REMAP_MAX) _wxRemapCache.delete(_wxRemapCache.keys().next().value);
+}
+// Draw `paint(ctx)` into a scratch canvas, recolor it, cache and return the result.
+function wxRemapNow(key, level, paint) {
+    const hit = wxRemapGet(key);
+    if (hit !== undefined) return hit;
+    const c = document.createElement('canvas');
+    c.width = c.height = 256;
+    const g = c.getContext('2d', { willReadFrequently: true });
+    g.imageSmoothingEnabled = false;
+    paint(g);
+    const v = remapTile(g, level) ? c : WX_EMPTY;
+    wxRemapPut(key, v);
+    return v;
+}
+const _wxJobsNow = [], _wxJobsLater = [];
+let _wxSliceQueued = false;
+function wxSchedule(job, visible) {
+    (visible ? _wxJobsNow : _wxJobsLater).push(job);
+    if (!_wxSliceQueued) { _wxSliceQueued = true; setTimeout(_wxSlice, 0); }
+}
+function _wxSlice() {
+    _wxSliceQueued = false;
+    const t0 = performance.now();
+    while (_wxJobsNow.length || _wxJobsLater.length) {
+        const job = _wxJobsNow.length ? _wxJobsNow.shift() : _wxJobsLater.shift();
+        try { job(); } catch (e) { console.error('[NEXRAD]', e); }
+        if (performance.now() - t0 > 8) break;
+    }
+    if (_wxJobsNow.length || _wxJobsLater.length) { _wxSliceQueued = true; setTimeout(_wxSlice, 0); }
+}
+function wxPaintTile(ctx, v) {
+    if (v && v !== WX_EMPTY) ctx.drawImage(v, 0, 0);
 }
 
 // ── Weather tile cache + neighbor-zoom prefetch ────────────────────────────────────────────
@@ -2411,33 +2325,39 @@ const MrmsEramLayer = L.GridLayer.extend({
         // by asking for an EPSG:4326 bbox for a Mercator tile — so this adds no new distortion.
         const slot = nexradReplayTime();
         if (slot) {
-            const draw = src => {
-                if (!src) return;
+            const rkey = `${slot}|${level}|${coords.z}/${coords.x}/${coords.y}`;
+            const crop = (src, g) => {
                 const x1 = (sw.lng - CONUS_W) / (CONUS_E - CONUS_W) * src.width;
                 const x2 = (ne.lng - CONUS_W) / (CONUS_E - CONUS_W) * src.width;
                 const y1 = (CONUS_N - ne.lat) / (CONUS_N - CONUS_S) * src.height;
                 const y2 = (CONUS_N - sw.lat) / (CONUS_N - CONUS_S) * src.height;
                 // Wholly outside the CONUS composite (Alaska, Hawaii, ocean) → leave it blank.
                 if (x2 <= 0 || x1 >= src.width || y2 <= 0 || y1 >= src.height) return;
-                ctx.imageSmoothingEnabled = false;
-                ctx.drawImage(src, x1, y1, x2 - x1, y2 - y1, 0, 0, 256, 256);
-                remapTile(ctx, level);
+                g.drawImage(src, x1, y1, x2 - x1, y2 - y1, 0, 0, 256, 256);
             };
-            // Composite already decoded → draw now, so a zoom in replay is seamless too.
-            if (_conusReady.has(slot)) { draw(_conusReady.get(slot)); finish(); return tile; }
-            conusComposite(slot).then(src => { draw(src); done(null, tile); })
-                                .catch(() => done(null, tile));
+            const later = src => wxSchedule(() => {
+                if (src) wxPaintTile(ctx, wxRemapNow(rkey, level, g => crop(src, g)));
+                done(null, tile);
+            }, true);
+            const hit = wxRemapGet(rkey);
+            if (hit !== undefined) { wxPaintTile(ctx, hit); finish(); return tile; }
+            if (_conusReady.has(slot)) { later(_conusReady.get(slot)); return tile; }
+            conusComposite(slot).then(later).catch(() => done(null, tile));
             return tile;
         }
 
-        const e = wxImage(nexradTileUrl(bbox));
-        const draw = ent => {
-            if (ent.state !== 'ok') return;   // blank tile on error
-            ctx.drawImage(ent.img, 0, 0, 256, 256);
-            remapTile(ctx, level);
-        };
-        if (e.state !== 'loading') { draw(e); finish(); }
-        else e.waiters.push(ent => { draw(ent); done(null, tile); });
+        const url = nexradTileUrl(bbox);
+        const rkey = `${wxGen}|${level}|${url}`;
+        const hit = wxRemapGet(rkey);
+        if (hit !== undefined) { wxPaintTile(ctx, hit); finish(); return tile; }
+        const e = wxImage(url);
+        const later = ent => wxSchedule(() => {
+            if (ent.state === 'ok')   // blank tile on error
+                wxPaintTile(ctx, wxRemapNow(rkey, level, g => g.drawImage(ent.img, 0, 0, 256, 256)));
+            done(null, tile);
+        }, true);
+        if (e.state !== 'loading') later(e);
+        else e.waiters.push(later);
         return tile;
     }
 });
@@ -2463,7 +2383,15 @@ function _wxPump() {
         const e = wxImage(job.url);
         if (e.state !== 'loading') continue;
         _wxActive++;
-        e.waiters.push(() => { _wxActive--; _wxPump(); });
+        const gen = job.gen, url = job.url;
+        e.waiters.push(ent => {
+            _wxActive--; _wxPump();
+            const level = nexradLevel;
+            if (ent.state === 'ok' && gen === wxGen && level > 0)
+                wxSchedule(() => {
+                    if (gen === wxGen) wxRemapNow(`${gen}|${level}|${url}`, level, g => g.drawImage(ent.img, 0, 0, 256, 256));
+                }, false);
+        });
     }
 }
 function _wxQueueRing(layer, z, pad, out) {
@@ -2541,6 +2469,8 @@ function refreshNexrad() {
     if (!nexradLayer) return;
     wxGen++;   // new weather: don't serve the previous 5 minutes from cache
     for (const k of _wxImgCache.keys()) if (!k.startsWith(`${wxGen}|`)) _wxImgCache.delete(k);
+    if (!nexradReplayTime()) for (const k of _wxRemapCache.keys()) if (!k.startsWith(`${wxGen}|`)) _wxRemapCache.delete(k);
+    _wxJobsLater.length = 0;   // background recolors of the old weather
     const oldLayer = nexradLayer;
     const newLayer = createNexradLayer();
     nexradLayer = newLayer;
@@ -2554,7 +2484,7 @@ function refreshNexrad() {
 // A replay page builds no NEXRAD layer yet: it has no clock to ask the archive for, and
 // building one now would fetch live weather. onStart creates it once the clock exists.
 if (nexradLevel > 0 && !REPLAY_PAGE) updateNexrad();
-setInterval(refreshNexrad, 5 * 60 * 1000);
+SwimLive.every(refreshNexrad, 5 * 60 * 1000);
 
 document.getElementById('sel-nxlvl').addEventListener('change', function () {
     const v = this.value;
@@ -2606,7 +2536,19 @@ function staleHidden(f) {
     return !!(f.callsign && activeCallsignSet.has(f.callsign));
 }
 
+// isVisible is asked ~3 times per flight per redraw (callsign map, the marker loop, the overlay,
+// STCA), ~30,000 calls on a full feed: measured live 2026-12-21 at ~50 ms of each 2-second
+// redraw. The answer is kept per flight for one visibility epoch. doRender starts a new epoch
+// once activeCallsignSet is rebuilt, and invalidateAllMarkers starts one on any display change,
+// so between redraws every caller sees the same answer the drawn markers were built from.
+let _visEpoch = 1;
 function isVisible(f) {
+    if (f._visE === _visEpoch) return f._vis;
+    const v = _isVisibleNow(f);
+    f._visE = _visEpoch; f._vis = v;
+    return v;
+}
+function _isVisibleNow(f) {
     if (f.latitude == null || f.longitude == null) return false;
     // Allow DROPPED flights briefly — 1 minute grace for handoff transitions where
     // old center drops the track but new center hasn't sent position yet.
@@ -2634,6 +2576,10 @@ function isVisible(f) {
             }
         }
     }
+
+    // NON MODE-C off: beacon targets without Mode C are not displayed (TI 6110.100 Table 4-6).
+    if (!rfNonModeC && f.reportedAltitude == null && !fdbOverrides.has(f.gufi)
+        && !shouldShowFdb(f.gufi, classifyTrack(f))) return false;
 
     // Auto-revived (post-QX, new moving position arrived) — grant visibility
     // unconditionally so the revive isn't a single-frame blink under
@@ -2756,8 +2702,6 @@ function hoEventType(evt) {
 //   P=procedure, ↑=climbing, ↓=descending, +=above, -=below,
 //   X=no Mode C, N=no target, B=block alt, /=VFR
 
-const LDR_DX = 20;
-const LDR_DY = 0;   // flat horizontal leader line (ERAM default position 5 = right)
 const LDR_LEN = 40; // leader line length
 let CHAR_W = fontSize * 0.625;  // approx char width in ERAM font
 let LINE_H = fontSize * 1.25;   // line-height
@@ -2782,7 +2726,7 @@ function effDbPos(gufi) {
 // were at position N?" without mutating state.
 function getLeaderOffset(gufi, posOverride) {
     const pos = posOverride ?? effDbPos(gufi);
-    const level = ldrLenOverrides.get(gufi) ?? 1;
+    const level = ldrLenOverrides.get(gufi) ?? fdbLdrDefault;
     const len = level * LDR_LEN;
     if (len === 0) return { dx: 0, dy: 0 };
     const D = len * 0.707; // diagonal distance
@@ -2803,7 +2747,7 @@ function getLeaderOffset(gufi, posOverride) {
 
 // Position data block so the leader line endpoint aligns with the correct edge/line.
 // FDB anchor varies by direction:
-//   N:  left edge, between lines 3-4    NE: left edge, between lines 2-3
+//   N:  left edge, between lines 3-4    NE: left edge, between lines 1-2 (manual Fig 4-26)
 //   E:  left edge, between lines 2-3    SE: left edge, between lines 1-2
 //   S:  left edge, between lines 1-2    SW: right edge, between lines 1-2
 //   W:  right edge, between lines 2-3   NW: right edge, between lines 2-3
@@ -2820,16 +2764,35 @@ function getDbAnchor(gufi, numLines, posOverride) {
     // FDB (4 lines): direction-specific anchor
     switch (pos) {
         case 8: return { xShift: 0,  yShift: -3 * LINE_H };  // N:  left edge, between 3-4
-        case 9: return { xShift: 0,  yShift: -2 * LINE_H };  // NE: left edge, between 2-3
+        case 9: return { xShift: 0,  yShift: -LINE_H };       // NE: left edge, between 1-2 (TI 6110.100 Fig 4-26; CRC draws it at 2-3)
         case 5:
         case 6: return { xShift: 0,  yShift: -2 * LINE_H };  // E:  left edge, between 2-3
         case 3: return { xShift: 0,  yShift: -LINE_H };       // SE: left edge, between 1-2
         case 2: return { xShift: 0,  yShift: -LINE_H };       // S:  left edge, between 1-2
-        case 1: return { xShift: -1, yShift: -LINE_H };       // SW: right edge, between 1-2
-        case 4: return { xShift: -1, yShift: -2 * LINE_H };   // W:  right edge, between 2-3
+        case 1:
+        case 4: {
+            // TI 6110.100 4.14 note + Fig 4-28: a short call sign in the W or SW position
+            // takes the leader to line one, ending at the end of the call sign.
+            const sw = shortCallsignLine1(gufi);
+            if (sw != null) return { xShift: -1, yShift: -0.5 * LINE_H, line1W: sw };
+            return pos === 1
+                ? { xShift: -1, yShift: -LINE_H }                 // SW: right edge, between 1-2
+                : { xShift: -1, yShift: -2 * LINE_H };            // W:  right edge, between 2-3
+        }
         case 7: return { xShift: -1, yShift: -2 * LINE_H };   // NW: right edge, between 2-3
         default: return { xShift: 0, yShift: -2 * LINE_H };
     }
+}
+
+// Width in px of FDB line 1 (Column 0 + call sign) when the call sign is shorter than
+// the lines under it, else null. Used for the W/SW short call sign leader (Fig 4-28).
+function shortCallsignLine1(gufi) {
+    const f = flights.get(gufi);
+    if (!f) return null;
+    const cs = (f.callsign || '???').length;
+    const below = Math.max(7, (formatAltLine(f) || '').length);
+    if (cs >= below) return null;
+    return Math.round((1.5 + cs) * CHAR_W);
 }
 
 // Check if flight is in reduced separation area (at or below FL230)
@@ -2948,23 +2911,13 @@ function isCidRecycled(gufi, f) {
     return owner != null && owner.gufi !== gufi;
 }
 
-function getSymbolClass(f) {
-    // Coast: no position update for >2 scan cycles
-    if (isCoasting(f)) return 'ac-sym-coast';
-    // Reduced separation: at or below FL230 → dot
-    if (f.callsign && isReducedSep(f)) return 'ac-sym-reduced-sep';
-    // SFDPS en route flights are virtually all transponder-equipped correlated targets.
-    if (f.callsign) return 'ac-sym-corr-bcn';      // \ Correlated Beacon (most common)
-    if (f.squawk) return 'ac-sym-uncorr-bcn';       // / Uncorrelated Beacon
-    return 'ac-sym-flat-track';                      // ◇ Unknown/no identification
-}
-
 // History symbol character per target type (drawn on canvas)
 function getSymbolChar(f) {
     // Coast: no position update for >2 scan cycles
     if (isCoasting(f)) return '#';
     // Reduced separation: at or below FL230 → dot
     if (f.callsign && isReducedSep(f)) return '\u2022';  // • dot
+    if (String(f.squawk || '') === '1200') return 'V';  // Code 1200 Beacon (TI 6110.100 Table 4-1)
     if (f.callsign) return '\\';   // Correlated Beacon (most common)
     if (f.squawk) return '/';      // Uncorrelated Beacon
     return '\u25C7';               // ◇ Unknown
@@ -3072,7 +3025,6 @@ function applyDwell(el, gufi) {
         b.style.cssText = `position:absolute;top:${topStyle};left:calc(1.5ch + 1px);width:${w - chOff}px;height:${h - heightAdj}px;border:1px solid #FFFF44;pointer-events:none;box-sizing:border-box;z-index:10;opacity:1;`;
         dbEl.appendChild(b);
     }
-    const f = flights.get(gufi);
     // Brighten both FDB and LDB on hover
     dbEl.style.opacity = '1';
 }
@@ -3094,6 +3046,13 @@ function removeDwell(el, gufi) {
 // Aircraft icon for TMU mode (pointing north/up, rotated by heading)
 const AIRCRAFT_ICON_PATH = 'M 0 -8 L 1.3 -5 L 1.3 -1 L 8 2 L 7.5 3 L 1.8 1.5 L 1.8 5 L 4 7 L 0 6 L -4 7 L -1.8 5 L -1.8 1.5 L -7.5 3 L -8 2 L -1.3 -1 L -1.3 -5 Z';
 
+// FDB position symbol (Table 4-2): H for a flight in hold, else the flat-track diamond. A coast
+// track shows # instead (4.5.2), which the caller handles by drawing neither.
+function positionSymHtml(f, emrgCls) {
+    if (holdInfo(f)) return `<div class="ac-sym-hold${emrgCls}">H</div>`;
+    return `<div class="ac-sym-flat-track${emrgCls}"></div>`;
+}
+
 function buildTargetSym(symChar, isEmrg, extraStyle) {
     const c = isEmrg ? '#ff4444' : '#cccc44';
     const st = extraStyle ? extraStyle + ';' : '';
@@ -3107,13 +3066,20 @@ function buildTargetSym(symChar, isEmrg, extraStyle) {
         // Uncorrelated beacon: 2px × 14px line, rotate(45deg) = forward slash /
         return hit + `<div style="position:absolute;width:2px;height:14px;left:-1px;top:-7px;background:${c};transform:rotate(45deg);pointer-events:none;z-index:2;${st}"></div>`;
     }
+    if (symChar === 'V') {
+        // Code 1200 beacon: two strokes meeting at the bottom
+        return hit + `<div style="position:absolute;pointer-events:none;z-index:2;${st}">`
+            + `<div style="position:absolute;width:2px;height:12px;left:-4px;top:-6px;background:${c};transform:rotate(-20deg)"></div>`
+            + `<div style="position:absolute;width:2px;height:12px;left:2px;top:-6px;background:${c};transform:rotate(20deg)"></div>`
+            + `</div>`;
+    }
     if (symChar === '\u2022') {
         // Reduced separation: 5px filled circle centered at (0,0)
         return hit + `<div style="position:absolute;width:5px;height:5px;left:-2.5px;top:-2.5px;border-radius:50%;background:${c};pointer-events:none;z-index:2;${st}"></div>`;
     }
     if (symChar === '#') {
         // Coast track: # — 2 horizontal lines + 2 slanted vertical lines (like /)
-        const sz = 14, g = 5, w = 2, slant = 3;
+        const sz = 14, g = 5, w = 2;
         return hit + `<div style="position:absolute;pointer-events:none;z-index:2;${st}">`
             + `<div style="position:absolute;width:${sz}px;height:${w}px;left:${-sz/2}px;top:${-g/2 - w/2}px;background:${c}"></div>`
             + `<div style="position:absolute;width:${sz}px;height:${w}px;left:${-sz/2}px;top:${g/2 - w/2}px;background:${c}"></div>`
@@ -3136,7 +3102,7 @@ function buildMarkerHtml(f, cls) {
     if (!showFdb) {
         // Data blocks off — just target symbol + diamond (no diamond for coast tracks)
         let html = buildTargetSym(symChar, isEmrg);
-        if (!coast) html += `<div class="ac-sym-flat-track${emrgCls}"></div>`;
+        if (!coast) html += positionSymHtml(f, emrgCls);
         return html;
     }
 
@@ -3157,7 +3123,7 @@ function buildMarkerHtml(f, cls) {
     let html;
     if (useFdb) {
         html = buildTargetSym(symChar, isEmrg);
-        if (!coast) html += `<div class="ac-sym-flat-track${emrgCls}"></div>`;
+        if (!coast) html += positionSymHtml(f, emrgCls);
     } else {
         const ldbOp = ldbBrightness / 100;
         html = buildTargetSym(symChar, isEmrg, `opacity:${ldbOp}`);
@@ -3176,12 +3142,13 @@ function buildMarkerHtml(f, cls) {
 
     // Compute data block CSS position
     let leftStyle;
-    if (isLeftPos) leftStyle = `right:${-ldr.dx + dbGap}px`;
+    if (anchor.line1W != null) leftStyle = `left:${ldr.dx - dbGap - anchor.line1W}px`;
+    else if (isLeftPos) leftStyle = `right:${-ldr.dx + dbGap}px`;
     else if (isVertical) leftStyle = `left:${ldr.dx - Math.round(CHAR_W * 1.5) - 2}px`;  // N/S: col0 sits left of leader endpoint
     else leftStyle = `left:${ldr.dx + dbGap}px`;
 
     // Left-positioned blocks: fixed min-width to prevent jitter during flash
-    const leftExtra = isLeftPos ? ` min-width:${Math.ceil(CHAR_W * 9.5)}px;` : '';
+    const leftExtra = (isLeftPos && anchor.line1W == null) ? ` min-width:${Math.ceil(CHAR_W * 9.5)}px;` : '';
 
     if (useFdb) {
         // Full Data Block (lines 1-4) — with leader line
@@ -3218,6 +3185,8 @@ function buildMarkerHtml(f, cls) {
         // yellow FDB and the CRR distance's magenta.
         const tbfmText = tbfmRdbText(f);
         if (tbfmText) rdbParts.push(`<span class="ac-rdb-tbfm">${tbfmText}</span>`);
+        // Non-ADS-B indicator (TI 6110.100 4.2.5): coral A, only when the plan positively lacks ADS-B out.
+        if (nonAdsbShow && f.adsb === false) rdbParts.push('<span class="ac-rdb-nonadsb">A</span>');
         if (rdbParts.length) {
             const rdbText = rdbParts.join(' ');
 
@@ -3232,42 +3201,40 @@ function buildMarkerHtml(f, cls) {
 
             html += `<div class="ac-rdb" style="left:${cfg.left}px; top:${cfg.top}px;">${rdbText}</div>`;
         }
-    } else if (ldbBrightness > 0) {
+    } else if (ldbBrightness > 0 && radarFilterShowsLdb(f) && ldbInLimits(f)) {
         // VCI clears when track goes to LDB
         vciActive.delete(f.gufi);
         // Limited Data Block (2-3 lines) — no leader line, right next to target
         const ldbOp = ldbBrightness / 100;
-        const l1 = f.callsign || '???';
+        const l1 = esc(f.callsign || '???');
         const alt = f.reportedAltitude ?? f.assignedAltitude;
-        const l2 = alt != null ? String(Math.round(alt / 100)).padStart(3, '0') : '';
+        // Enhanced format (E-LDB): line 2 is the FDB's line 2 (TI 6110.100 4.3, 4.4).
+        const eldb = eldbSet.has(f.gufi);
+        let l2 = eldb ? esc(formatAltLine(f)) : (alt != null ? String(Math.round(alt / 100)).padStart(3, '0') : '');
+        if (eldb && vriButtonPressed) { const v = vriText(f); if (v) l2 += ` <span class="ac-vri">${v}</span>`; }
         const dbCls = isEmrg ? ' emrg' : '';
-        // Add third line with squawk code when CODE button is pressed
+        // Line 3: special code text always; the reported code while CODE is held (4.3.4.1).
+        // No line 3 when there is no reported code.
         let ldbContent = `${l1}\n${l2}`;
-        if (codeButtonPressed) {
-            const squawk = f.squawk ? String(f.squawk).padStart(4, '0') : '    ';
-            ldbContent += `\n${squawk}`;
+        const code = reportedCodeText(f);
+        if (code && (codeButtonPressed || /^[A-Z]/.test(code))) {
+            ldbContent += `\n${code}`;
         }
-        html += `<div class="ac-db ldb${dbCls}" style="left:${Math.ceil(CHAR_W)}px; top:${-LINE_H}px; opacity:${ldbOp};">${ldbContent}</div>`;
+        html += `<div class="ac-db ldb${dbCls}" style="left:${Math.ceil(CHAR_W)}px; top:${-ldbLineH()}px; opacity:${ldbOp};">${ldbContent}</div>`;
     }
     // ldbBrightness === 0 for LDB → no data block at all
 
     return html;
 }
 
-function formatDatablock(f, cls) {
-    // Line 1: Field A (callsign)
-    const l1 = f.callsign || '???';
-
-    // Line 2: Field B + status + Field C (per ERAM spec)
-    const l2 = formatAltLine(f);
-
-    // Line 3: Field D (CID) + Field E
-    const l3 = formatLine3(f, cls);
-
-    // Line 4: Field F (full ICAO destination)
-    const l4 = f.destination || '';
-
-    return l4 ? `${l1}\n${l2}\n${l3}\n${l4}` : `${l1}\n${l2}\n${l3}`;
+// Paired = the track is associated with a flight plan (TI 6110.100 4.15).
+function isPairedTrack(f) {
+    return !!(f.origin || f.destination || f.route || f.aircraftType);
+}
+// Whether the radar filter lets this non-FDB track carry an LDB (target symbol stays either way).
+function radarFilterShowsLdb(f) {
+    if (rfAllLdbs || eldbSet.has(f.gufi)) return true;
+    return isPairedTrack(f) ? rfPrLdb : rfUnpLdb;
 }
 
 // Format FDB with Column 0 inline (VCI, R) — returns HTML
@@ -3314,7 +3281,15 @@ function formatFdbHtml(f, cls) {
     const hsf = getEffectiveHsf(f);
 
     const l1 = esc(f.callsign || '???');
-    const l2 = esc(formatAltLine(f));
+    const altLine = formatAltLine(f);
+    let l2 = esc(altLine);
+    // Coral box around the last character of Field B (the first three characters).
+    if (nonRvsmEligible(f) && /^\d{3}/.test(altLine))
+        l2 = esc(altLine.slice(0, 2)) + `<span class="ac-nonrvsm">${esc(altLine[2])}</span>` + esc(altLine.slice(3));
+    if (vriButtonPressed) {
+        const v = vriText(f);
+        if (v) l2 += ` <span class="ac-vri">${v}</span>`;
+    }
     const l3text = formatLine3(f, cls);
     const l3esc = esc(l3text);
     const l4 = formatLine4(f, l3text.length);
@@ -3344,7 +3319,7 @@ function formatFdbHtml(f, cls) {
     html += `${col0Hit}${l1}\n`;
     html += `${showVci ? col0Vci : col0Hit}${l2}\n`;
     html += `${showR ? col0R : col0Sp}${l3}`;
-    if (l4) html += `\n${col0Sp}${l4}`;
+    if (l4) html += `\n${col0Sp}<span class="ac-line4">${l4}</span>`;
     if (showPortalFence && (poInfo || showR)) {
         let fenceColor;
         if (cls === 'emrg') {
@@ -3415,87 +3390,163 @@ function getPointoutIndicator(f) {
 }
 
 function formatAltLine(f) {
+    // Local controller overrides win when present; the server fills gaps. Server auto-clears
+    // local overrides only when it sends genuinely new values. The text rules are shared with
+    // the EDST GPD in shared/eram-fmt.js.
     const localA = localAssignedAlt.get(f.gufi);
     const localI = localInterimAlt.get(f.gufi);
     const localR = localReportedAlt.get(f.gufi);
-
-    // Local controller overrides win when present; server fills gaps
-    // Server auto-clears local overrides only when it sends genuinely new values
     const assigned = localA ? localA.feet : (f.assignedAltitude ?? null);
     const reported = localR ? localR.feet : (f.reportedAltitude ?? null);
     const interim = localI ? localI.feet : (f.interimAltitude ?? null);
 
-    const afl = assigned != null ? String(Math.round(assigned / 100)).padStart(3, '0') : '';
-    const rfl = reported != null ? String(Math.round(reported / 100)).padStart(3, '0') : '';
+    // VFR/OTP: local QZ override wins, then the server's assignedVfr
+    let vfr = null;
+    if (localA && (localA.rules === 'VFR' || localA.rules === 'OTP')) vfr = localA.rules;
+    else if (!localA && f.assignedVfr) vfr = 'VFR';
 
-    // VFR/OTP display — local QZ override wins, then server assignedVfr
-    const isVfr = (localA && (localA.rules === 'VFR' || localA.rules === 'OTP')) || (!localA && f.assignedVfr);
-    if (isVfr) {
-        const localRules = localA ? localA.rules : null;
-        const prefix = localRules === 'OTP' ? 'OTP' : 'VFR';
-        // VFR with altitude (vfrPlus) → VFR/055; VFR without → just VFR
-        if (afl) return rfl ? `${prefix}/${rfl}` : `${prefix}/${afl}`;
-        return rfl ? `${prefix}/${rfl}` : prefix;
+    let block = null;
+    if (localA && localA.block) block = { text: localA.block, floor: localA.floorFeet, ceil: localA.ceilFeet };
+    else if (!localA && f.blockFloor != null && f.blockCeiling != null) block = { floor: f.blockFloor, ceil: f.blockCeiling };
+
+    return EramFmt.altLine({
+        assigned, reported, interim, vfr, block,
+        interimInd: localI ? localI.type : null,
+        initSide: f._altInitialSide || 0,
+    });
+}
+
+// Special code text for a reported beacon code (Table 4-3), else the code itself.
+const SPECIAL_CODE_TEXT = { '7500': 'HIJK', '7600': 'RDOF', '7700': 'EMRG' };
+function reportedCodeText(f) {
+    if (!f.squawk) return '';
+    const c = String(f.squawk).padStart(4, '0');
+    return SPECIAL_CODE_TEXT[c] || c;
+}
+
+// Vertical rate in ft/min from the reported altitudes of the last ~minute (VRI, 4.3.5).
+// SFDPS carries no vertical rate, so it is the slope over the samples held; null under
+// two samples 8 s apart.
+function noteAltSample(f) {
+    if (!f || f.reportedAltitude == null) return;
+    const t = histClock() - (f.fixAge != null ? f.fixAge * 1000 : 0);
+    const a = f._altSamples || (f._altSamples = []);
+    const last = a[a.length - 1];
+    if (last && (t < last.t - 60000)) a.length = 0;          // replay seek backwards
+    if (last && Math.abs(t - last.t) < 1000) { last.alt = f.reportedAltitude; return; }
+    a.push({ t, alt: f.reportedAltitude });
+    while (a.length > 2 && t - a[0].t > 60000) a.shift();
+}
+function vertRateFpm(f) {
+    const a = f._altSamples;
+    if (!a || a.length < 2) return null;
+    const first = a[0], last = a[a.length - 1];
+    const dt = (last.t - first.t) / 60000;
+    if (dt < 8 / 60) return null;
+    return (last.alt - first.alt) / dt;
+}
+// "+18" / "-18": hundreds of ft/min, nothing under 100 ft/min (Figure 4-11).
+function vriText(f) {
+    const r = vertRateFpm(f);
+    if (r == null || Math.abs(r) < 100) return '';
+    const h = Math.round(Math.abs(r) / 100);
+    return (r > 0 ? '+' : '-') + h;
+}
+
+// ── Conflict alert (STCA) ──
+// The rules are in eram/stca.js (window.EramStca). This runs a detection pass every 5 s over the
+// tracks on this scope, keeps the pairs, and marks which FDBs blink (TI 6110.100 4.3.10: text array,
+// leader, vector and position symbol, bright/dim). ERAM generates an alert only when one of the pair
+// is owned in your facility, so nothing is computed with no facility selected. A pair suppressed in
+// the CONFLICT ALERT view (11.2, middle-click X) keeps its entry and stops blinking.
+const stcaPairs = new Map();       // pair key (callsigns, sorted) → { key, a, b, ga, gb, startSec, minNm }
+const stcaSuppressed = new Set();  // pair keys suppressed in the Conflict Alert view
+let stcaGufis = new Set();         // gufis in an unsuppressed pair
+let stcaClassed = new Set();       // gufis whose marker currently carries the blink class
+function stcaKey(f) { return f.callsign || f.gufi; }
+function stcaPairKey(a, b) { const x = stcaKey(a), y = stcaKey(b); return x < y ? `${x}|${y}` : `${y}|${x}`; }
+function stcaTrack(gufi, f) {
+    if (f.latitude == null || f.longitude == null || f.reportedAltitude == null) return null;
+    if (f.trackVelocityX == null || f.trackVelocityY == null || isCoasting(f)) return null;
+    const la = localAssignedAlt.get(gufi), li = localInterimAlt.get(gufi);
+    const assigned = la ? la.feet : (f.assignedAltitude ?? null);
+    const interim = li ? li.feet : (f.interimAltitude ?? null);
+    const vfr = la ? (la.rules === 'VFR' || la.rules === 'OTP') : (!!f.assignedVfr || f.flightRules === 'VFR');
+    // Bring every fix to the same instant before projecting it (fixes are up to a scan old).
+    const age = Math.min(effAgeSec(f), 26) / 3600;
+    const cos = Math.cos(f.latitude * Math.PI / 180) || 1;
+    return {
+        key: gufi, callsign: f.callsign || '', modeS: f.modeSCode || '', squawk: f.squawk || '',
+        lat: f.latitude + f.trackVelocityY * age / 60,
+        lon: f.longitude + f.trackVelocityX * age / 60 / cos,
+        alt: f.reportedAltitude, dbAlt: interim ?? assigned, vr: vertRateFpm(f),
+        vx: f.trackVelocityX, vy: f.trackVelocityY, vfr, nonRvsm: f.rvsm === false,
+        own: (f.controllingFacility || '') === myFacility,
+    };
+}
+function stcaPass() {
+    stcaPairs.clear();
+    if (!myFacility || !window.EramStca) { stcaGufis = new Set(); return; }
+    const tracks = [];
+    for (const [gufi, f] of flights) {
+        if (!isVisible(f) || isDedupHidden(gufi, f) || manuallyHidden.has(gufi)) continue;
+        const t = stcaTrack(gufi, f);
+        if (t) tracks.push(t);
     }
-
-    // Block altitude (per CRC spec):
-    //   Within block (±200ft): {floor}B{ceil} — conforming, hide Mode C
-    //   Outside block: {floor}B{reported} — ceiling replaced by actual position
-    if (localA && localA.block) {
-        if (reported != null && localA.floorFeet != null && localA.ceilFeet != null
-            && reported >= localA.floorFeet - 200 && reported <= localA.ceilFeet + 200)
-            return localA.block;
-        // Outside block: show floor + B + reported
-        const localFloor = localA.block.split('B')[0];
-        return rfl ? `${localFloor}B${rfl}` : localA.block;
+    const next = new Set();
+    for (const p of window.EramStca.detect(tracks, t => t.own)) {
+        const fa = flights.get(p.a), fb = flights.get(p.b);
+        if (!fa || !fb) continue;
+        const key = stcaPairKey(fa, fb);
+        stcaPairs.set(key, { key, a: stcaKey(fa), b: stcaKey(fb), ga: p.a, gb: p.b, startSec: p.startSec, minNm: p.minNm });
+        if (!stcaSuppressed.has(key)) { next.add(p.a); next.add(p.b); }
     }
-    if (!localA && f.blockFloor != null && f.blockCeiling != null) {
-        const floor = String(Math.round(f.blockFloor / 100)).padStart(3, '0');
-        const ceil = String(Math.round(f.blockCeiling / 100)).padStart(3, '0');
-        if (reported != null && reported >= f.blockFloor - 200 && reported <= f.blockCeiling + 200)
-            return `${floor}B${ceil}`;
-        // Outside block: show floor + B + reported
-        return rfl ? `${floor}B${rfl}` : `${floor}B${ceil}`;
-    }
+    // A suppression ends with its conflict.
+    for (const k of stcaSuppressed) if (!stcaPairs.has(k)) stcaSuppressed.delete(k);
+    stcaGufis = next;
+    applyStcaClasses();
+}
+// FDBs only: the blink is the FDB's (4.3.10), and an LDB partner keeps its LDB.
+function stcaBlinking(gufi) {
+    if (!stcaGufis.has(gufi) || !showFdb || tmuMode) return false;
+    const f = flights.get(gufi);
+    return !!f && shouldShowFdb(gufi, classifyTrack(f));
+}
+function applyStcaClasses() {
+    const next = new Set();
+    for (const g of stcaGufis) if (stcaBlinking(g)) next.add(g);
+    for (const g of stcaClassed) if (!next.has(g)) markers.get(g)?.getElement()?.classList.remove('stca');
+    for (const g of next) markers.get(g)?.getElement()?.classList.add('stca');
+    const changed = next.size !== stcaClassed.size || [...next].some(g => !stcaClassed.has(g));
+    stcaClassed = next;
+    if (changed) drawOverlay();
+}
+// The bright/dim phase shared by the CSS blink and the canvas vectors (1 s cycle).
+function stcaDimPhase() { return Math.floor(Date.now() / 500) % 2 === 1; }
+setInterval(() => { try { stcaPass(); } catch (e) { console.error('[STCA]', e); } }, 5000);
+// Vectors are on the canvas, so they blink only if it is redrawn at the blink rate.
+// One phase for both, toggled on <body> rather than per-element CSS animations so every
+// blinking block is bright or dim together with its vector.
+setInterval(() => {
+    document.body.classList.toggle('stca-dim', stcaClassed.size > 0 && stcaDimPhase());
+    if (stcaClassed.size) drawOverlay();
+}, 500);
 
-    // Interim/procedure/local altitude → T, P, or L indicator
-    if (interim != null) {
-        const ifl = String(Math.round(interim / 100)).padStart(3, '0');
-        const localType = localI ? localI.type : null;
-        const indicator = localType === 'P' ? 'P' : localType === 'L' ? 'L' : 'T';
-        return rfl ? `${ifl}${indicator}${rfl}` : `${ifl}${indicator}`;
-    }
+// Non-RVSM indicator (4.12.1): a flight whose plan positively lacks RVSM approval, assigned
+// inside RVSM airspace (FL290-FL410). The server sends rvsm=false only when item 10a is present
+// and has no W, so nothing is flagged on a guess.
+function nonRvsmEligible(f) {
+    if (!nonRvsmShow || f.rvsm !== false) return false;
+    const la = localAssignedAlt.get(f.gufi);
+    if (la ? (la.rules === 'VFR' || la.rules === 'OTP') : f.assignedVfr) return false;
+    const a = la ? la.feet : f.assignedAltitude;
+    return a != null && a >= 29000 && a <= 41000;
+}
 
-    if (assigned == null && reported == null) return '';
-    if (assigned == null) return rfl;
-
-    // No Mode C reported → X indicator: {assigned}XXXX
-    if (reported == null) return `${afl}XXXX`;
-
-    const aAlt = Math.round(assigned / 100);
-    const rAlt = Math.round(reported / 100);
-    const diff = rAlt - aAlt;
-
-    // Conforming (at altitude, within ±2 FL / 200ft) → C, hide Field C
-    if (Math.abs(diff) <= 2) return `${afl}C`;
-
-    // Non-conforming: track initial side to distinguish ↑↓ (on course) vs +- (overshoot)
-    // _altInitialSide records whether reported was above (+1) or below (-1) assigned
-    // when the aircraft first became non-conforming (or when assigned altitude changed).
-    // Same side as initial → ↑ or ↓ (still en route); crossed to opposite side → + or - (overshot).
-    const initSide = f._altInitialSide || 0;
-    if (initSide < 0) {
-        // Started below assigned (was climbing)
-        if (diff < 0) return `${afl}\u2191${rfl}`;  // ↑ still below, climbing to assigned
-        return `${afl}+${rfl}`;  // + overshot above assigned
-    } else if (initSide > 0) {
-        // Started above assigned (was descending)
-        if (diff > 0) return `${afl}\u2193${rfl}`;  // ↓ still above, descending to assigned
-        return `${afl}-${rfl}`;  // - overshot below assigned
-    }
-    // No initial side recorded yet — fall back to current position
-    if (diff < 0) return `${afl}\u2191${rfl}`;
-    return `${afl}\u2193${rfl}`;
+function holdInfo(f) {
+    if (!f.callsign || !f.destination) return null;
+    const d = String(f.destination).toUpperCase();
+    return holdingNow.get(`${String(f.callsign).toUpperCase()}|${d.length === 4 && d[0] === 'K' ? d.slice(1) : d}`) || null;
 }
 
 function formatLine3(f, cls) {
@@ -3506,11 +3557,12 @@ function formatLine3(f, cls) {
     // Normal Field E: single-letter destination + 3-digit groundspeed, or just groundspeed
     const gsStr = destLetter && gs ? `${cid}${destLetter}${gs}` : gs ? `${cid} ${gs}` : cid;
 
-    // ── CODE button: show squawk code when pressed ──
-    if (codeButtonPressed) {
-        const squawk = f.squawk ? String(f.squawk).padStart(4, '0') : '    ';
-        return `${cid}${squawk}`;
-    }
+    // ── CODE override (TI 6110.100 4.3.4.1): the surveillance reported code in Field E, no
+    //    timesharing. A special code shows its text instead; no reported code is 4 blanks.
+    if (codeButtonPressed) return `${cid} ${reportedCodeText(f) || '    '}`;
+
+    // ── SPEED override (4.3.4.2): ground speed in Field E of ALL FDBs, no timesharing.
+    if (speedButtonPressed) return gs ? `${cid} ${gs}` : `${cid}    `;
 
     // ── ERAM Field E priority (per specification) ──
 
@@ -3521,15 +3573,6 @@ function formatLine3(f, cls) {
     if (f.squawk === '1276') return `${cid} ADIZ`;
     if (f.squawk === '7400') return `${cid} LLNK`;
     if (f.squawk === '7777') return `${cid} AFIO`;
-
-    // 1.5 SPEED button: show speed instead of handoff when pressed
-    if (speedButtonPressed) {
-        const hoEvt = hoEventType(f.handoffEvent);
-        if (hoEvt && f.handoffReceiving) {
-            // Flight has active handoff and SPEED button is pressed — show speed
-            return gsStr;
-        }
-    }
 
     // 2. Active handoff — flash in Field E (uses global flashTime so ALL tracks sync)
     //    H = proposed, O = accepted/executing, K = forced acceptance (/OK)
@@ -3729,6 +3772,7 @@ function processFlightUpdate(f) {
         for (const key in f) {
             existing[key] = f[key];
         }
+        if ('reportedAltitude' in f) noteAltSample(existing);
 
         // Set initial side for altitude indicators after merge (when we have both values)
         // _altInitialSide: -1 = started below assigned (climbing), +1 = started above (descending)
@@ -3791,6 +3835,7 @@ function processFlightUpdate(f) {
             f._altInitialSide = Math.abs(d) <= 2 ? 0 : (d < 0 ? -1 : 1);
         }
         flights.set(f.gufi, f);
+        noteAltSample(f);
     }
 
     // Handoff targeting our sector → immediately set FDB + rebuild marker
@@ -3829,13 +3874,11 @@ function connectWs() {
     const ws = _ws = new WebSocket(`${proto}//${location.host}/ws`);
 
     ws.onopen = () => {
-        wsConnected = true;
         document.getElementById('connection-status').textContent = 'Connected';
         document.getElementById('connection-status').style.color = '#cccc44';
     };
 
     ws.onclose = () => {
-        wsConnected = false;
         document.getElementById('connection-status').textContent = 'Disconnected \u2014 reconnecting...';
         document.getElementById('connection-status').style.color = '#cc4444';
         if (!window.idlePaused || !window.idlePaused()) setTimeout(connectWs, 3000);
@@ -4055,6 +4098,7 @@ function applyAutoVci(gufi, now, f) {
             vciActive.add(gufi);
             vciAutoManaged.add(gufi);
             invalidateMarker(gufi);
+            stationVci(gufi);
         }
     } else {
         ownedSince.delete(gufi);
@@ -4068,6 +4112,7 @@ function applyAutoVci(gufi, now, f) {
                 vciAutoManaged.delete(gufi);
                 leftOwnAt.delete(gufi);
                 invalidateMarker(gufi);
+                stationVci(gufi);
             }
         }
     }
@@ -4082,24 +4127,11 @@ function dbRectFor(gufi, pos, pt, w, h) {
     const anchor = getDbAnchor(gufi, 4, pos);
     const dbGap = Math.ceil(CHAR_W * 0.5);
     let left;
-    if (anchor.xShift === -1) left = ldr.dx - dbGap - w;             // right-aligned block
+    if (anchor.line1W != null) left = ldr.dx - dbGap - anchor.line1W; // short call sign, W/SW
+    else if (anchor.xShift === -1) left = ldr.dx - dbGap - w;        // right-aligned block
     else if (pos === 2 || pos === 8) left = ldr.dx - Math.round(CHAR_W * 1.5) - 2;
     else left = ldr.dx + dbGap;
     return { x: pt.x + left, y: pt.y + ldr.dy + anchor.yShift, w, h };
-}
-
-function rectsOverlap(a, b) {
-    return a.x - AUTO_OFF_PAD < b.x + b.w && a.x + a.w + AUTO_OFF_PAD > b.x &&
-           a.y - AUTO_OFF_PAD < b.y + b.h && a.y + a.h + AUTO_OFF_PAD > b.y;
-}
-
-// Overlapping area in px², using the same padding convention as rectsOverlap
-// (`a` inflated by AUTO_OFF_PAD on all sides). Used to rank slots when the
-// screen is saturated and no slot is actually free.
-function overlapArea(a, b) {
-    const w = Math.min(a.x + a.w + AUTO_OFF_PAD, b.x + b.w) - Math.max(a.x - AUTO_OFF_PAD, b.x);
-    const h = Math.min(a.y + a.h + AUTO_OFF_PAD, b.y + b.h) - Math.max(a.y - AUTO_OFF_PAD, b.y);
-    return (w > 0 && h > 0) ? w * h : 0;
 }
 
 // Candidate octants ranked by how close they are to abeam the aircraft's own
@@ -4129,85 +4161,22 @@ function autoOffsetCandidates(f) {
 // then the other corners, then the cardinals.
 const AUTO_OFF_NO_VECTOR = [9, 3, 7, 1, 6, 4, 8, 2];
 
-// One placement pass over the on-screen FDBs. `entries` is [{gufi, f, pt, w, h}]
-// and `fixed` is the rects that auto-placed blocks must avoid but can't move
-// (manually positioned blocks and every target symbol).
+// One placement pass over the on-screen FDBs, by the shared engine (shared/auto-offset.js):
+// least movement, hold after a move, never cover a target or history dot when a slot avoids
+// it. `entries` is [{gufi, f, pt, w, h}]; `fixed` is the obstacles auto blocks must avoid but
+// can't move (hand-placed blocks, every target symbol, every history dot).
 function autoOffsetPass(entries, fixed, now) {
-    const placed = fixed.slice();
-    // Deterministic order — otherwise Map iteration order changes who yields to
-    // whom as flights come and go, and blocks shuffle for no reason.
-    entries.sort((a, b) => (a.gufi < b.gufi ? -1 : a.gufi > b.gufi ? 1 : 0));
-    // First free slot in preference order, or null if every one is taken.
-    const firstFree = (e, order) => {
-        for (const pos of order) {
-            const r = dbRectFor(e.gufi, pos, e.pt, e.w, e.h);
-            if (!placed.some(o => rectsOverlap(r, o))) return { pos, r };
-        }
-        return null;
-    };
-    // Saturation fallback: when nothing is free (zoomed out far, tiny screen,
-    // heavy traffic — overlap is then physically unavoidable), take the slot
-    // that overlaps least rather than dumping the block on its preferred side
-    // regardless. Ties go to the earlier slot, so this still favors abeam.
-    // Only walked when firstFree fails, so the common case pays nothing.
-    const leastOverlap = (e, order) => {
-        let best = null;
-        for (const pos of order) {
-            const r = dbRectFor(e.gufi, pos, e.pt, e.w, e.h);
-            let area = 0;
-            for (const o of placed) area += overlapArea(r, o);
-            if (!best || area < best.area) best = { pos, r, area };
-        }
-        return best;
-    };
-    const areaAt = (rect) => {
-        let area = 0;
-        for (const o of placed) area += overlapArea(rect, o);
-        return area;
-    };
-    for (const e of entries) {
-        const cands = autoOffsetCandidates(e.f);
-        const cur = autoDbPositions.get(e.gufi) ?? 9;
-        const curRect = dbRectFor(e.gufi, cur, e.pt, e.w, e.h);
-
-        // First sight of a track with a usable vector: park it abeam right away,
-        // so the standing arrangement is wingtip blocks rather than everything
-        // stacked at the NE default. Tracks with no vector yet are left at the
-        // default and get placed once they're moving.
-        if (!autoDbPositions.has(e.gufi) && cands) {
-            const pick = firstFree(e, cands) ?? leastOverlap(e, cands);
-            autoDbPositions.set(e.gufi, pick.pos);
-            autoDbMovedAt.set(e.gufi, now);
-            placed.push(pick.r);
-            invalidateMarker(e.gufi);
-            continue;
-        }
-
-        if (!placed.some(r => rectsOverlap(curRect, r))) {
-            placed.push(curRect);           // still clear — leave it exactly where it is
-            continue;
-        }
-        // In conflict. Hold anything placed recently so blocks don't chase each
-        // other around the target every render.
-        if (now - (autoDbMovedAt.get(e.gufi) ?? 0) < AUTO_OFF_HOLD_MS) {
-            placed.push(curRect);
-            continue;
-        }
-        const order = cands ?? AUTO_OFF_NO_VECTOR;
-        let best = firstFree(e, order);
-        if (!best) {
-            // Saturated: relocating is only worth it if it measurably reduces
-            // the overlap. Otherwise stay put — moving a block from one bad
-            // slot to an equally bad one is pure churn.
-            const alt = leastOverlap(e, order);
-            if (!alt || alt.area >= areaAt(curRect)) { placed.push(curRect); continue; }
-            best = alt;
-        }
-        autoDbPositions.set(e.gufi, best.pos);
-        autoDbMovedAt.set(e.gufi, now);
-        placed.push(best.r);
-        invalidateMarker(e.gufi);
-    }
+    const moved = SwimAutoOffset.place({
+        entries: entries.map((e) => Object.assign({ id: e.gufi }, e)),
+        obstacles: fixed,
+        rectFor: (e, pos) => dbRectFor(e.gufi, pos, e.pt, e.w, e.h),
+        // Abeam the track; tracks with no vector stay at the default until they move.
+        order: (e) => autoOffsetCandidates(e.f) || AUTO_OFF_NO_VECTOR,
+        initial: (e) => (autoOffsetCandidates(e.f) ? null : 9),
+        state: { pos: autoDbPositions, movedAt: autoDbMovedAt },
+        now, holdMs: AUTO_OFF_HOLD_MS, pad: AUTO_OFF_PAD,
+    });
+    for (const [gufi] of moved) invalidateMarker(gufi);
 }
 
 // Restore every data block to its live SWIM ("IRL") state: drop all local edits
@@ -4327,9 +4296,9 @@ function purgeStaleWasOwnOrHo() {
     }
 }
 
-function esc(s) {
-    return s.replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
-}
+// Shared with the EDST and the other pages (shared/util.js). A declaration, not a const, so it
+// is hoisted like the helper it replaces.
+function esc(s) { return SwimUtil.esc(s); }
 
 // ════════════════════════════════════════════════════════════════════════════
 // Change detection — lightweight hash to avoid rebuilding marker HTML
@@ -4342,7 +4311,7 @@ function flightHash(f, cls) {
     const hoc = hoCompletedInfo.has(f.gufi) ? 1 : 0;
     const rInd = shouldShowR(f, cls) ? 1 : 0;
     const dbPos = effDbPos(f.gufi);
-    const ldrLen = ldrLenOverrides.get(f.gufi) ?? 1;
+    const ldrLen = ldrLenOverrides.get(f.gufi) ?? fdbLdrDefault;
     const vci = vciActive.has(f.gufi) ? 1 : 0;
     const la = localAssignedAlt.get(f.gufi);
     const li = localInterimAlt.get(f.gufi);
@@ -4357,7 +4326,7 @@ function flightHash(f, cls) {
     const coast = isCoasting(f) ? 1 : 0;
     const ais = f._altInitialSide || 0;
     const tbfmH = tbfmRdbText(f);
-    return `${tbfmH}|${f.latitude}|${f.longitude}|${f.callsign}|${f.reportedAltitude}|${f.assignedAltitude}|${f.interimAltitude}|${f.assignedVfr||0}|${f.blockFloor||''}|${f.blockCeiling||''}|${f.squawk}|${f.assignedSquawk||''}|${f.handoffEvent}|${f.handoffReceiving}|${f.controllingFacility}|${f.controllingSector}|${f.groundSpeed}|${f.destination}|${getCid(f)}|${cls}|${useFdb}|${useFdb ? 0 : ldbBrightness}|${hoc}|${rInd}|${dbPos}|${ldrLen}|${vci}|${laH}|${liH}|${lrH}|${line4Mode}|${f.aircraftType||''}|${hsfH}|${hsfS}|${f.clearanceHeading||''}|${f.clearanceSpeed||''}|${f.clearanceText||''}|${poAck}|${f.pointoutOriginatingUnit||''}|${f.pointoutReceivingUnit||''}|${coast}|${f.flightStatus||''}|${ais}|${showPortalFence?1:0}`;
+    return `${tbfmH}|${f.latitude}|${f.longitude}|${f.callsign}|${f.reportedAltitude}|${f.assignedAltitude}|${f.interimAltitude}|${f.assignedVfr||0}|${f.blockFloor||''}|${f.blockCeiling||''}|${f.squawk}|${f.assignedSquawk||''}|${f.handoffEvent}|${f.handoffReceiving}|${f.controllingFacility}|${f.controllingSector}|${f.groundSpeed}|${f.destination}|${getCid(f)}|${cls}|${useFdb}|${useFdb ? 0 : ldbBrightness}|${hoc}|${rInd}|${dbPos}|${ldrLen}|${vci}|${laH}|${liH}|${lrH}|${line4Mode}|${f.aircraftType||''}|${hsfH}|${hsfS}|${f.clearanceHeading||''}|${f.clearanceSpeed||''}|${f.clearanceText||''}|${poAck}|${f.pointoutOriginatingUnit||''}|${f.pointoutReceivingUnit||''}|${coast}|${f.flightStatus||''}|${ais}|${showPortalFence?1:0}|${fdbLdrDefault}|${nonRvsmEligible(f)?1:0}|${eldbSet.has(f.gufi)?1:0}|${holdInfo(f)?1:0}|${nonAdsbShow && f.adsb === false ? 1 : 0}|${radarFilterShowsLdb(f)?1:0}`;
 }
 
 // ════════════════════════════════════════════════════════════════════════════
@@ -4372,6 +4341,7 @@ function invalidateAllMarkers() {
         const el = m.getElement();
         if (el) el._lastHash = '';
     }
+    _visEpoch++;
     lastRenderTime = 0; // trigger immediate render on next frame
 }
 
@@ -4380,6 +4350,9 @@ function render() {
 
     const now = performance.now();
     if (now - lastRenderTime < RENDER_INTERVAL) return;
+    // Hold the 2 s repaint while the map is being dragged (it would stall the drag); it runs as
+    // soon as the pan ends (moveend resets lastRenderTime).
+    if (mapPanning()) return;
     lastRenderTime = now;
 
     try {
@@ -4430,6 +4403,7 @@ function doRender() {
         if (f.callsign && f.flightStatus === 'ACTIVE' && f.latitude != null && f.longitude != null && effAgeSec(f) <= 60)
             activeCallsignSet.add(f.callsign);
     }
+    _visEpoch++;   // fresh visibility for this redraw (see isVisible)
     // Build a fast lookup of visible flights by callsign (for validation pass)
     // Structure: callsign → {set: Set<gufi>, first: gufi} for O(1) lookup and iteration
     const visibleByCallsign = new Map();  // callsign → {set, first}
@@ -4616,6 +4590,7 @@ function doRender() {
                         if (vciActive.has(gufi)) vciActive.delete(gufi);
                         else vciActive.add(gufi);
                         vciAutoManaged.delete(gufi);  // manual toggle → stop auto-managing this track
+                        stationVci(gufi);
                         el._lastHash = '';
                         lastRenderTime = 0;
                         return;
@@ -4636,7 +4611,7 @@ function doRender() {
                         const hasL0 = lf && getPointoutIndicator(lf);
                         const fieldATop = rect.top + (hasL0 ? LINE_H : 0);
                         if (e.clientX >= rect.left && e.clientX <= rect.right &&
-                            e.clientY >= fieldATop && e.clientY <= fieldATop + LINE_H) {
+                            e.clientY >= fieldATop && e.clientY <= fieldATop + dbLineH(dbEl)) {
                             // Click on Field A → toggle dwell lock
                             if (dwellLocked.has(gufi)) {
                                 dwellLocked.delete(gufi);
@@ -4645,6 +4620,14 @@ function doRender() {
                                 dwellLocked.add(gufi);
                                 applyDwell(el, gufi);
                             }
+                            return;
+                        }
+                        // LDB altitude field: toggle paired LDB <-> Enhanced LDB (TI 6110.100 4.4)
+                        if (dbEl.classList.contains('ldb') && mca.text.trim().length === 0
+                            && Math.floor((e.clientY - fieldATop) / dbLineH(dbEl)) === 1) {
+                            if (eldbSet.has(gufi)) eldbSet.delete(gufi); else eldbSet.add(gufi);
+                            el._lastHash = '';
+                            lastRenderTime = 0;
                             return;
                         }
                         // Field menu detection (FDB only): line 2 = altitude, line 3 = heading/speed, line 4 = free text
@@ -4755,6 +4738,7 @@ function doRender() {
                         if (vciActive.has(gufi)) vciActive.delete(gufi);
                         else vciActive.add(gufi);
                         vciAutoManaged.delete(gufi);  // manual toggle → stop auto-managing this track
+                        stationVci(gufi);
                         el._lastHash = '';
                         lastRenderTime = 0;
                         return;
@@ -4777,9 +4761,21 @@ function doRender() {
                         // Offset Field A detection when Line 0 (point-out) is present
                         const hasL0 = f && getPointoutIndicator(f);
                         const fieldATop = rect.top + (hasL0 ? LINE_H : 0);
-                        if (e.clientX >= rect.left && e.clientX <= rect.right &&
-                            e.clientY >= fieldATop && e.clientY <= fieldATop + LINE_H) {
-                            showFlightInRA(f);
+                        if (mca.text.trim().length === 0 &&
+                            e.clientX >= rect.left && e.clientX <= rect.right &&
+                            e.clientY >= fieldATop && e.clientY <= fieldATop + dbLineH(dbEl)) {
+                            // Implied flight plan readout (TI 6110.100 4.6): the CFR view
+                            // when it is open, else the RA.
+                            if (window.EramViews?.isOpen('cfr')) window.EramViews.cfrAdd(f);
+                            else showFlightInRA(f);
+                            return;
+                        }
+                        // LDB altitude field: toggle paired LDB <-> Enhanced LDB (TI 6110.100 4.4)
+                        if (dbEl.classList.contains('ldb') && mca.text.trim().length === 0
+                            && Math.floor((e.clientY - fieldATop) / dbLineH(dbEl)) === 1) {
+                            if (eldbSet.has(gufi)) eldbSet.delete(gufi); else eldbSet.add(gufi);
+                            el._lastHash = '';
+                            lastRenderTime = 0;
                             return;
                         }
                         // Field menu detection (FDB only, middle-click): same as left-click
@@ -4830,6 +4826,9 @@ function doRender() {
         }
     }
 
+    // Conflict alert blink: markers created this frame pick up the class here.
+    if (stcaGufis.size || stcaClassed.size) applyStcaClasses();
+
     // Auto offset: runs after the markers exist so block sizes can be measured
     // from the DOM. Any position change lands on the next render (the new
     // position is in flightHash, so the marker rebuilds itself).
@@ -4837,11 +4836,21 @@ function doRender() {
         // All measurement first, then all writes — keeps this to one reflow.
         const estW = Math.ceil(CHAR_W * 10), estH = 4 * LINE_H;
         const movable = [], fixed = [];
+        const histCut = performance.now() - (MAX_HISTORY * SCAN_INTERVAL);
+        const hw = Math.max(4, CHAR_W * 0.8), hh = Math.max(4, LINE_H * 0.6);
         for (const t of autoOffsetTracks) {
             const pt = map.latLngToContainerPoint(t.ll);
             // Target symbols are obstacles for every track, FDB or not — an
             // offset block should never be parked on top of another return.
-            fixed.push({ x: pt.x - CHAR_W, y: pt.y - LINE_H / 2, w: CHAR_W * 2, h: LINE_H });
+            fixed.push({ x: pt.x - CHAR_W, y: pt.y - LINE_H / 2, w: CHAR_W * 2, h: LINE_H, wt: SwimAutoOffset.W_TARGET });
+            // So are the history dots, its own and everyone else's, while history is shown.
+            if (showHistory && !tmuMode) {
+                for (const h of flightHistory.get(t.gufi) || []) {
+                    if (h.time && h.time < histCut) continue;
+                    const hp = map.latLngToContainerPoint([h.lat, h.lon]);
+                    fixed.push({ x: hp.x - hw / 2, y: hp.y - hh / 2, w: hw, h: hh, wt: SwimAutoOffset.W_HIST });
+                }
+            }
             if (!t.fdb) continue;
             const el = markers.get(t.gufi)?.getElement();
             const db = el && el.querySelector('.ac-db');
@@ -4851,6 +4860,11 @@ function doRender() {
             if (dbPositions.has(t.gufi)) fixed.push(dbRectFor(t.gufi, dbPositions.get(t.gufi), pt, w, h));
             else movable.push({ gufi: t.gufi, f: t.f, pt, w, h });
         }
+        const sz = map.getSize();
+        let blocksArea = 0;
+        for (const m of movable) blocksArea += m.w * m.h;
+        // Zoom 6 (a whole center) is the wide end: 2 px there, +1 px per level in.
+        AUTO_OFF_PAD = SwimAutoOffset.pad(SwimAutoOffset.roomForZoom(map.getZoom(), 6), blocksArea, sz.x * sz.y);
         autoOffsetPass(movable, fixed, now);
     }
 
@@ -4905,14 +4919,8 @@ setInterval(() => {
 }, 500);
 
 // ════════════════════════════════════════════════════════════════════════════
-// Sidebar controls
+// Hidden setting controls (the old sidebar; state only, see eram.css #sidebar-wrapper)
 // ════════════════════════════════════════════════════════════════════════════
-document.getElementById('sidebar-toggle').addEventListener('click', function () {
-    const sidebar = document.getElementById('sidebar');
-    sidebar.classList.toggle('collapsed');
-    this.innerHTML = sidebar.classList.contains('collapsed') ? '&#9654;' : '&#9664;';
-});
-
 document.getElementById('sel-facility').addEventListener('change', function () {
     myFacility = this.value;
     mySectors.clear();
@@ -5026,8 +5034,10 @@ document.getElementById('chk-mca-kb').addEventListener('change', function () {
 });
 
 let preTmuLdbBrightness = 50;  // Store LDB brightness before TMU mode
-document.getElementById('chk-tmu').addEventListener('change', function () {
-    tmuMode = this.checked;
+// TMU mode (ours): LDBs off for a flow view. Was a sidebar box; now XX TMU ON|OFF.
+function setTmuMode(on) {
+    if (!!on === tmuMode) return;
+    tmuMode = !!on;
     if (tmuMode) {
         preTmuLdbBrightness = ldbBrightness;
         ldbBrightness = 0;
@@ -5039,7 +5049,7 @@ document.getElementById('chk-tmu').addEventListener('change', function () {
     document.body.classList.toggle('tmu-mode', tmuMode);
     invalidateAllMarkers();
     drawOverlay();
-});
+}
 
 // Single entry point for the Auto VCI toggle — used by both the sidebar
 // checkbox and the XX VCI ON/OFF command so they can't drift apart.
@@ -5082,9 +5092,6 @@ document.getElementById('chk-auto-offset').addEventListener('change', function (
     setAutoOffset(this.checked);
 });
 
-document.getElementById('btn-restore-blocks').addEventListener('click', function () {
-    restoreAllBlocks();
-});
 
 const chkMca = document.getElementById('chk-mca');
 const chkRa = document.getElementById('chk-ra');
@@ -5117,24 +5124,34 @@ if (chkTime) {
 //     saveSettingsToLocalStorage();
 // });
 
-// Share view: copy a link that reproduces this scope (facility, settings, map view, menu positions).
-document.getElementById('btn-share-view').addEventListener('click', async function () {
+// Share view (XX SHARE): copy a link that reproduces this scope (facility, settings, map view, menu positions).
+async function shareViewLink() {
     saveSettingsToLocalStorage();   // make sure eram-settings reflects the current view
-    const copied = await ViewLink.copy({
+    return ViewLink.copy({
         ls: ViewLink.collectLocal(['eram-settings', 'boxPos_', 'checklist-pos-']),
     });
-    if (copied) {
-        this.textContent = 'Copied';
-        setTimeout(() => { this.textContent = 'Copy view link'; }, 1500);
-    }
-});
+}
 
-document.getElementById('btn-fullscreen').addEventListener('click', function () {
-    if (!document.fullscreenElement) {
-        document.documentElement.requestFullscreen().catch(() => {});
-    } else {
-        document.exitFullscreen();
-    }
+// Font face: 'eram' (default, vEDST's ERAMv300), 'edst' (EDSTv300), 'mono' (DejaVu) or 'pixel'
+// (ERAMv110.ttf). Owner's choices 2026-12-21, ledger docs/fidelity/eram.md.
+const FONT_FACES = ['eram', 'edst', 'mono', 'pixel'];
+let fontFace = 'eram';
+function eramFontStack() {
+    return getComputedStyle(document.documentElement).getPropertyValue('--eram-font').trim() || 'monospace';
+}
+function applyFontFace() {
+    const root = document.documentElement;
+    root.classList.toggle('eram-pixel-font', fontFace === 'pixel');
+    root.classList.toggle('eram-face-edst', fontFace === 'edst');
+    root.classList.toggle('eram-face-mono', fontFace === 'mono');
+    const sel = document.getElementById('sel-fontface');
+    if (sel) sel.value = fontFace;
+    try { invalidateAllMarkers(); drawOverlay(); } catch { /* scope not built yet: first render picks the face up */ }
+}
+document.getElementById('sel-fontface').addEventListener('change', function () {
+    fontFace = FONT_FACES.includes(this.value) ? this.value : 'eram';
+    applyFontFace();
+    saveSettingsToLocalStorage();
 });
 
 document.getElementById('sel-fontsize').addEventListener('change', function () {
@@ -5274,7 +5291,6 @@ function updateTextBrightness() {
         styleEl.textContent = `
             .tb-btn .tb-label { color: ${textColor} !important; }
             .tb-btn .tb-value { color: ${textColor} !important; }
-            .tb-btn .tb-menu-ind { color: ${textColor} !important; }
             #tb-tearoff-btn .tb-tearoff-label { color: ${textColor} !important; }
         `;
     } catch (e) {
@@ -5325,7 +5341,9 @@ function updateCursorBrightness() {
         }
 
         // Generate new SVG cursor with interpolated color
-        const cursorSvg = `url("${eramCursorUri(cursorColor)}") 8 8, default`;
+        // CURSOR SIZE 1-5 (TI 6110.100 5.4): 16 px at 1, 4 px more per step, to 32 px at 5.
+        const px = 16 + 4 * (Math.max(1, Math.min(5, tbState.cursorSize || 1)) - 1);
+        const cursorSvg = `url("${eramCursorUri(cursorColor, px)}") ${px / 2} ${px / 2}, default`;
 
         styleEl.textContent = `
             :root { --eram-cursor: ${cursorSvg}; }
@@ -5343,9 +5361,10 @@ function updateCursorBrightness() {
 // cursor is used, so normal movement has no drawn-cursor lag.
 const CURSOR_EDGE_PX = 9;
 
-function eramCursorUri(color) {
+function eramCursorUri(color, px) {
     const c = encodeURIComponent(color);
-    return `data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='16' height='16'%3E%3Cline x1='8' y1='1' x2='8' y2='4' stroke='${c}' stroke-width='4.5'/%3E%3Cline x1='8' y1='12' x2='8' y2='15' stroke='${c}' stroke-width='4.5'/%3E%3Cline x1='1' y1='8' x2='4' y2='8' stroke='${c}' stroke-width='4.5'/%3E%3Cline x1='12' y1='8' x2='15' y2='8' stroke='${c}' stroke-width='4.5'/%3E%3Crect x='4' y='4' width='8' height='8' fill='none' stroke='${c}' stroke-width='1.3'/%3E%3C/svg%3E`;
+    px = px || 16;
+    return `data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='${px}' height='${px}' viewBox='0 0 16 16'%3E%3Cline x1='8' y1='1' x2='8' y2='4' stroke='${c}' stroke-width='4.5'/%3E%3Cline x1='8' y1='12' x2='8' y2='15' stroke='${c}' stroke-width='4.5'/%3E%3Cline x1='1' y1='8' x2='4' y2='8' stroke='${c}' stroke-width='4.5'/%3E%3Cline x1='12' y1='8' x2='15' y2='8' stroke='${c}' stroke-width='4.5'/%3E%3Crect x='4' y='4' width='8' height='8' fill='none' stroke='${c}' stroke-width='1.3'/%3E%3C/svg%3E`;
 }
 
 // The native cursor is rasterized at 16x16 and then scaled for the display's DPI, which
@@ -5422,9 +5441,51 @@ function interpolateColor(hexColor, factor) {
 // The button's getValue() reads altFilterLow/altFilterHigh but is only
 // re-invoked on a full toolbar re-render — invoke it directly so QD
 // commands and onDec middle-click clears flip the readout immediately.
+// ── Range (TI 6110.100 3.1): the display's vertical extent in NM ──
+// Set exactly: zoomSnap is lifted for the one call so a typed 120 reads 120, not the nearest 0.1
+// zoom step. Two passes because the Mercator span is not quite linear in zoom.
+let rangePrevNm = null;
+function getRangeNm() {
+    const b = map.getBounds();
+    return (b.getNorth() - b.getSouth()) * 60;
+}
+function setRangeNm(nm, remember = true) {
+    const want = EramTb.clampRange(nm);
+    if (want == null) return;
+    const before = Math.round(getRangeNm());
+    if (want === before) return;
+    if (remember) rangePrevNm = before;
+    const snap = map.options.zoomSnap;
+    map.options.zoomSnap = 0;
+    try {
+        for (let i = 0; i < 2; i++) {
+            const z = EramTb.zoomForRange(map.getZoom(), getRangeNm(), want);
+            map.setZoom(Math.max(map.getMinZoom(), Math.min(map.getMaxZoom(), z)), { animate: false });
+        }
+    } finally { map.options.zoomSnap = snap; }
+    saveSettingsToLocalStorage();
+}
+
+// Set the Targets limits, the LDB limits or both ('tgt' | 'ldb' | 'both'); QD sets both.
+function setAltLimits(which, lo, hi) {
+    if (which !== 'ldb') {
+        altFilterLow = lo; altFilterHigh = hi;
+        const loEl = document.getElementById('inp-alt-low');
+        const hiEl = document.getElementById('inp-alt-high');
+        if (loEl) loEl.value = lo;
+        if (hiEl) hiEl.value = hi;
+    }
+    if (which !== 'tgt') { ldbLimLow = lo; ldbLimHigh = hi; }
+    invalidateAllMarkers();
+    lastRenderTime = 0;
+    saveSettingsToLocalStorage();
+    refreshAltLimButtons();
+}
+function altLimDisplay() {
+    return EramTb.altLimLabel({ lo: altFilterLow, hi: altFilterHigh }, { lo: ldbLimLow, hi: ldbLimHigh });
+}
 function refreshAltLimButtons() {
-    const display = (altFilterLow|0).toString().padStart(3, '0') + 'B' +
-                    (altFilterHigh|0).toString().padStart(3, '0');
+    const display = altLimDisplay();
     for (const btn of document.querySelectorAll('.tb-btn')) {
         const labelEl = btn.querySelector('.tb-label');
         if (!labelEl) continue;
@@ -5545,11 +5606,49 @@ function updateFdbBrightness() {
             .ac-po-pending, .ac-po-accepted { color: ${fdbColor} !important; }
             .fdb-leader line { stroke: ${fdbColor} !important; }
             .ac-sym-flat-track { border-color: ${fdbColor} !important; }
-            .fdb.dwell { color: #FFFF44 !important; }
-            .fdb.dwell .ac-col0 { color: #FFFF44 !important; }
-            .fdb.dwell .ac-po-pending, .fdb.dwell .ac-po-accepted { color: #FFFF44 !important; }
-            .fdb-leader.dwell line { stroke: #FFFF44 !important; }
-            .ac-sym-flat-track.dwell { border-color: #FFFF44 !important; }
+            .fdb.dwell { color: ${dwellColor()} !important; }
+            .fdb.dwell .ac-col0 { color: ${dwellColor()} !important; }
+            .fdb.dwell .ac-po-pending, .fdb.dwell .ac-po-accepted { color: ${dwellColor()} !important; }
+            .fdb-leader.dwell line { stroke: ${dwellColor()} !important; }
+            .ac-sym-flat-track.dwell { border-color: ${dwellColor()} !important; }
+        `;
+        updateLine4Brightness();
+    } catch (e) {
+        // tbState not yet initialized
+    }
+}
+
+// The yellow data block ramp shared by FDB/LDB: black -> #606038 (0-30) -> #FFFF44 (30-100).
+function dbYellow(brightness) {
+    if (brightness <= 30) return interpolateColor('#606038', brightness / 30);
+    const t = (brightness - 30) / 70;
+    return `rgb(${Math.round(96 + 159 * t)}, ${Math.round(96 + 159 * t)}, ${Math.round(56 + 12 * t)})`;
+}
+
+// DWELL (Table 4-7): brightness of the dwell emphasis. 50 (the default) is full #FFFF44, as before.
+function dwellColor() {
+    try { return dbYellow(Math.min(100, 30 + (tbState.bright.dwell / 50) * 70)); } catch (e) { return '#FFFF44'; }
+}
+
+function updateDwellBrightness() {
+    updateFdbBrightness();
+    updateLdbBrightness();
+    invalidateAllMarkers();
+}
+
+// LINE 4 (Table 4-7): FDB line 4 and the FDB VRI. 50 (the default) matches the FDB.
+function updateLine4Brightness() {
+    try {
+        let styleEl = document.getElementById('dynamic-line4-brightness');
+        if (!styleEl) {
+            styleEl = document.createElement('style');
+            styleEl.id = 'dynamic-line4-brightness';
+            document.head.appendChild(styleEl);
+        }
+        const b = tbState.bright.line4b;
+        styleEl.textContent = b === 50 ? '' : `
+            .fdb .ac-line4, .fdb .ac-vri { color: ${dbYellow(Math.round(tbState.bright.fdb * b / 50))} !important; }
+            .fdb.dwell .ac-line4, .fdb.dwell .ac-vri { color: ${dwellColor()} !important; }
         `;
     } catch (e) {
         // tbState not yet initialized
@@ -5588,7 +5687,7 @@ function updateLdbBrightness() {
 
         styleEl.textContent = `
             .ldb { color: ${ldbColor} !important; }
-            .ldb.dwell { color: #FFFF44 !important; }
+            .ldb.dwell { color: ${dwellColor()} !important; }
         `;
     } catch (e) {
         // tbState not yet initialized
@@ -5789,6 +5888,11 @@ function updateFontSize() {
             font-size: ${fontSize}px !important;
             line-height: ${LINE_H}px !important;
         }
+        ${rdbFontSize ? `.ac-rdb { font-size: ${rdbFontSize}px !important; }` : ''}
+        ${ldbFontSize ? `.ac-db.ldb { font-size: ${ldbFontSize}px !important; line-height: ${ldbLineH()}px !important; }` : ''}
+        ${line4FontOff ? `.ac-db .ac-line4 { font-size: ${Math.max(6, fontSize + line4FontOff)}px; }` : ''}
+        .tb-btn .tb-label { font-size: ${toolbarFontPx}px; line-height: ${toolbarFontPx + 1}px; }
+        .tb-btn .tb-value { font-size: ${toolbarFontPx - 1}px; line-height: ${toolbarFontPx}px; }
     `;
 }
 
@@ -5963,7 +6067,7 @@ function showFlightDetail(gufi) {
         ['Wake', f.wakeCategory],
         ['Equip', f.equipmentQualifier || ''],
         ['Datalink', f.dataLinkCode],
-        ['Remarks', f.remarks || ''],
+        ['Remarks', String(f.remarks || '').replace(/\|/g, ' ').trim()],
         ['Last msg', f.lastMsgSource],
         ['Last seen', f.lastSeen],
     ];
@@ -5985,24 +6089,11 @@ function closeFd() {
 // ── Route line display ──
 // ── QU route display system ──────────────────────────────────────────────
 // Great-circle distance in nautical miles between two lat/lon points
-function gcDistNm(lat1, lon1, lat2, lon2) {
-    const toRad = Math.PI / 180;
-    const dLat = (lat2 - lat1) * toRad;
-    const dLon = (lon2 - lon1) * toRad;
-    const a = Math.sin(dLat / 2) ** 2 +
-        Math.cos(lat1 * toRad) * Math.cos(lat2 * toRad) * Math.sin(dLon / 2) ** 2;
-    return 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a)) * 3440.065;  // Earth radius in nm
-}
+// Great-circle math is shared with the EDST (shared/geo.js).
+function gcDistNm(lat1, lon1, lat2, lon2) { return SwimGeo.distNm(lat1, lon1, lat2, lon2); }
 
 // Initial true bearing (degrees 0-360) from point 1 to point 2
-function gcBearing(lat1, lon1, lat2, lon2) {
-    const toRad = Math.PI / 180;
-    const dLon = (lon2 - lon1) * toRad;
-    const y = Math.sin(dLon) * Math.cos(lat2 * toRad);
-    const x = Math.cos(lat1 * toRad) * Math.sin(lat2 * toRad) -
-              Math.sin(lat1 * toRad) * Math.cos(lat2 * toRad) * Math.cos(dLon);
-    return (Math.atan2(y, x) / toRad + 360) % 360;
-}
+function gcBearing(lat1, lon1, lat2, lon2) { return SwimGeo.bearing(lat1, lon1, lat2, lon2); }
 
 // Magnetic declination for CONUS (2025 epoch, bilinear interpolation)
 // Returns degrees (positive = east, negative = west)
@@ -6068,6 +6159,27 @@ async function resolveLocation(loc) {
         }
     } catch {}
     return null;
+}
+
+// Circle Location Text Box (TI 6110.100 5.5): a fix name, a fix-radial-distance (BOS090010,
+// magnetic radial) or a latitude/longitude. Returns the point, null when the fix is not known
+// (NOT FOUND), or false when the entry is not one of those forms (INVALID).
+async function resolveCircleLocation(text) {
+    const t = String(text || '').trim().toUpperCase();
+    const frd = t.match(/^([A-Z][A-Z0-9]{1,4})(\d{3})(\d{3})$/);
+    if (frd) {
+        const fix = await resolveLocation(frd[1]);
+        if (!fix || fix.isTrack) return null;
+        const trueBrg = (parseInt(frd[2], 10) + magDeclination(fix.lat, fix.lon) + 360) % 360;
+        const d = parseInt(frd[3], 10) / 3440.065, b = trueBrg * Math.PI / 180;
+        const la1 = fix.lat * Math.PI / 180, lo1 = fix.lon * Math.PI / 180;
+        const la2 = Math.asin(Math.sin(la1) * Math.cos(d) + Math.cos(la1) * Math.sin(d) * Math.cos(b));
+        const lo2 = lo1 + Math.atan2(Math.sin(b) * Math.sin(d) * Math.cos(la1), Math.cos(d) - Math.sin(la1) * Math.sin(la2));
+        return { lat: la2 * 180 / Math.PI, lon: lo2 * 180 / Math.PI };
+    }
+    if (!/^[A-Z][A-Z0-9]{1,4}$/.test(t) && !/^\d{2,4}[NS]\/\d{3,5}[EW]$/.test(t)) return false;
+    const loc = await resolveLocation(t);
+    return loc && !loc.isTrack ? { lat: loc.lat, lon: loc.lon } : null;
 }
 
 // Format bearing/distance/time for RA display
@@ -6295,7 +6407,7 @@ function updateActiveRoutes() {
         const maxNm = speed * mins / 60;
         const prog = findRouteProgress(r.waypoints, f.latitude, f.longitude,
             f.trackVelocityX, f.trackVelocityY);
-        const { latlngs, reachedDest } = trimRouteForward(r.waypoints, prog.index, prog.frac, maxNm);
+        const { latlngs } = trimRouteForward(r.waypoints, prog.index, prog.frac, maxNm);
         if (latlngs.length > 0) latlngs[0] = [f.latitude, f.longitude];
         if (latlngs.length < 2) continue;
 
@@ -6318,6 +6430,60 @@ setInterval(() => {
 }, 1000);
 
 setInterval(() => { if (selectedGufi) showFlightDetail(selectedGufi); }, 5000);
+
+// ════════════════════════════════════════════════════════════════════════════
+// Scope options written by the /eram config page (SCOPE OPTIONS). The settings sidebar is
+// gone; its controls stay hidden and hold the state, so a change made on the config page in
+// another window is applied here by setting the hidden control and firing its own handler.
+// ════════════════════════════════════════════════════════════════════════════
+const SCOPE_OPTION_CONTROLS = [
+    // [settings key, control id, kind, invert]
+    ['facilityOnly', 'chk-facility-only', 'check'],
+    ['autoVci', 'chk-auto-vci', 'check'],
+    ['autoOffset', 'chk-auto-offset', 'check'],
+    ['scrollZoom', 'chk-scroll-zoom', 'check'],
+    ['mcaKb', 'chk-mca-kb', 'check'],
+    ['numinv', 'numpad-inverted', 'check', true],
+    ['showMapBg', 'chk-mapbg', 'check'],
+    ['mcaVisible', 'chk-mca', 'check'],
+    ['raVisible', 'chk-ra', 'check'],
+    ['timeVisible', 'chk-time', 'check'],
+    ['fontFace2', 'sel-fontface', 'select'],
+    ['boundaryStyle', 'sel-boundary-style', 'select'],
+];
+function applyScopeOptions(settings) {
+    for (const [key, id, kind, invert] of SCOPE_OPTION_CONTROLS) {
+        if (settings[key] === undefined) continue;
+        const el = document.getElementById(id);
+        if (!el) continue;
+        if (kind === 'check') {
+            const want = invert ? !settings[key] : !!settings[key];
+            if (el.checked !== want) { el.checked = want; el.dispatchEvent(new Event('change')); }
+        } else if (el.value !== String(settings[key])) {
+            el.value = String(settings[key]);
+            el.dispatchEvent(new Event('change'));
+        }
+    }
+    const nb = settings.nasrBrightness || {};
+    for (const [k, id] of [['centerlines', 'rng-centerlines'], ['proc', 'rng-proc']]) {
+        const el = document.getElementById(id);
+        if (el && nb[k] !== undefined && parseInt(el.value) !== nb[k]) {
+            el.value = nb[k];
+            el.dispatchEvent(new Event('input'));
+        }
+    }
+}
+window.addEventListener('storage', (e) => {
+    if (e.key === 'eram-settings' && e.newValue) {
+        try { applyScopeOptions(JSON.parse(e.newValue)); } catch (err) { console.warn('[ERAM] scope options:', err); }
+    } else if (e.key === 'eram.bndSource' && e.newValue) {
+        setBoundarySource(e.newValue);
+    } else if (e.key === 'eram.bndAltFollow' && e.newValue) {
+        const cb = document.getElementById('chk-bnd-altfollow');
+        const want = e.newValue === '1';
+        if (cb && cb.checked !== want) { cb.checked = want; cb.dispatchEvent(new Event('change')); }
+    }
+});
 
 // ════════════════════════════════════════════════════════════════════════════
 // URL-based settings persistence
@@ -6352,6 +6518,9 @@ function loadSettingsFromLocalStorage() {
         if (settings.line4Mode) line4Mode = settings.line4Mode;
         if (settings.showMapBg !== undefined) showMapBg = settings.showMapBg;
         if (settings.fontSize !== undefined) fontSize = settings.fontSize;
+        // fontFace2: the old fontFace 'edst' meant DejaVu, before the vEDST faces; it is not carried over.
+        if (FONT_FACES.includes(settings.fontFace2)) { fontFace = settings.fontFace2; applyFontFace(); }
+        else if (settings.fontFace === 'pixel') { fontFace = 'pixel'; applyFontFace(); }
         if (settings.altFilterLow !== undefined) altFilterLow = settings.altFilterLow;
         if (settings.altFilterHigh !== undefined) altFilterHigh = settings.altFilterHigh;
         if (settings.ldbBrightness !== undefined) ldbBrightness = settings.ldbBrightness;
@@ -6381,13 +6550,29 @@ function loadSettingsFromLocalStorage() {
         if (settings.scopeBckgrd !== undefined) scopeBckgrd = settings.scopeBckgrd;
         if (settings.scopeBcklght !== undefined) scopeBcklght = settings.scopeBcklght;
         if (settings.tbVisible !== undefined) window._tbVisible = settings.tbVisible;
+        if (settings.tbBottom !== undefined) setToolbarBottom(settings.tbBottom);
         // DB-fields toggles
         if (settings.showPortalFence !== undefined) showPortalFence = settings.showPortalFence;
+        if (Number.isInteger(settings.fdbLdrDefault) && settings.fdbLdrDefault >= 0 && settings.fdbLdrDefault <= 3) fdbLdrDefault = settings.fdbLdrDefault;
+        if (settings.nonRvsmShow !== undefined) nonRvsmShow = !!settings.nonRvsmShow;
+        if (settings.nonAdsbShow !== undefined) nonAdsbShow = !!settings.nonAdsbShow;
+        if (settings.rfAllLdbs !== undefined) rfAllLdbs = !!settings.rfAllLdbs;
+        if (settings.rfPrLdb !== undefined) rfPrLdb = !!settings.rfPrLdb;
+        if (settings.rfUnpLdb !== undefined) rfUnpLdb = !!settings.rfUnpLdb;
+        if (settings.rfNonModeC !== undefined) rfNonModeC = !!settings.rfNonModeC;
+        if (settings.rdbFontSize !== undefined) rdbFontSize = settings.rdbFontSize | 0;
+        if (settings.ldbFontSize !== undefined) ldbFontSize = settings.ldbFontSize | 0;
+        if (settings.line4FontOff !== undefined) line4FontOff = Math.max(EramTb.LINE4_MIN, Math.min(EramTb.LINE4_MAX, settings.line4FontOff | 0));
+        if (settings.toolbarFontPx >= 8 && settings.toolbarFontPx <= 14) toolbarFontPx = settings.toolbarFontPx | 0;
+        if (settings.ldbLimLow !== undefined) ldbLimLow = settings.ldbLimLow | 0;
+        if (settings.ldbLimHigh !== undefined) ldbLimHigh = settings.ldbLimHigh | 0;
+        else if (settings.altFilterHigh !== undefined) { ldbLimLow = altFilterLow; ldbLimHigh = altFilterHigh; }
         if (settings.crrRdbEnabled !== undefined) crrRdbEnabled = settings.crrRdbEnabled;
         if (settings.crrRdbOffset !== undefined) crrRdbOffset = settings.crrRdbOffset;
         if (settings.staRdbEnabled !== undefined) staRdbEnabled = settings.staRdbEnabled;
         if (settings.delayRdbEnabled !== undefined) delayRdbEnabled = settings.delayRdbEnabled;
-        if (settings.delayFormatMinutes !== undefined) delayFormatMinutes = settings.delayFormatMinutes;
+        // DELAY FORMAT is a hold-down button now (TI 6110.100 4.9), so a saved state is not restored.
+        if (settings.cursorSize >= 1 && settings.cursorSize <= 5) tbState.cursorSize = settings.cursorSize;
         if (settings.artccBoundShow !== undefined) artccBoundShow = settings.artccBoundShow;
         if (settings.artccBoundBrightness !== undefined) artccBoundBrightness = settings.artccBoundBrightness;
         if (settings.stateBoundShow !== undefined) stateBoundShow = settings.stateBoundShow;
@@ -6464,9 +6649,11 @@ function loadSettingsFromLocalStorage() {
 }
 
 function saveSettingsToLocalStorage() {
+    if (window._prefSetLoading) return;   // a Pref Set is being invoked: the page reloads with it
     // While replaying an incident the facility/sectors belong to that incident, not to the live
     // scope — persist them separately and leave the live selection exactly as it was.
     if (INCIDENT_ID) saveIncidentSelection();
+    else stationAnnounce();
     const settings = {
         settingsVersion: SETTINGS_VERSION,
         facility: INCIDENT_ID ? _liveSel.facility : myFacility,
@@ -6480,6 +6667,7 @@ function saveSettingsToLocalStorage() {
         line4Mode,
         showMapBg,
         fontSize,
+        fontFace2: fontFace,
         altFilterLow,
         altFilterHigh,
         ldbBrightness,
@@ -6500,16 +6688,19 @@ function saveSettingsToLocalStorage() {
         // DB-fields toggles — user explicitly asked these be persisted so
         // PORTAL FENCE doesn't have to be turned off on every page refresh.
         showPortalFence,
+        fdbLdrDefault, nonRvsmShow, nonAdsbShow, rfAllLdbs, rfPrLdb, rfUnpLdb, rfNonModeC, rdbFontSize,
+        ldbFontSize, line4FontOff, toolbarFontPx, ldbLimLow, ldbLimHigh,
         crrRdbEnabled,
         crrRdbOffset,
         staRdbEnabled,
         delayRdbEnabled,
-        delayFormatMinutes,
+        cursorSize: tbState.cursorSize,
         artccBoundShow,
         artccBoundBrightness,
         stateBoundShow,
         stateBoundBrightness,
         tbVisible: window._tbVisible,
+        tbBottom: !!window._tbBottom,
         tbState: { bright: tbState.bright },
         // Map position/zoom
         mapCenter: map.getCenter(),
@@ -6559,6 +6750,12 @@ document.addEventListener('mouseup', e => {
 
 // Map click: when MCA has content, left-clicking empty map inserts a ▽ location placeholder
 map.on('click', (e) => {
+    // With nothing being typed, a click is offered to the D-side, which may use it to pick a
+    // direct-to fix (ours, EDST Options Menu). Tolerance: 12 px at this zoom.
+    if (!mca.text.trim() && window.EramLink && !REPLAY_PAGE) {
+        const a = map.containerPointToLatLng([0, 0]), b = map.containerPointToLatLng([12, 0]);
+        EramLink.send('mapclick', { lat: e.latlng.lat, lon: e.latlng.lng, tolNm: Math.abs(b.lng - a.lng) * 60 * Math.cos(e.latlng.lat * Math.PI / 180) });
+    }
     if (mca.text.trim().length > 0) {
         // Format lat/lon as DDMMN/DDDMMW for ERAM-style location entry
         const lat = e.latlng.lat;
@@ -6610,15 +6807,9 @@ mapEl.addEventListener('auxclick', (e) => {
 // ════════════════════════════════════════════════════════════════════════════
 // MCA (Message Composition Area)
 // ════════════════════════════════════════════════════════════════════════════
-const mca = {
-    text: '',
-    cursor: 0,
-    overstrike: true,   // true = overstrike (_), false = insert (|)
-    feedback: [],       // array of { type: 'ok'|'err'|'info', text: string }
-    lastCommand: '',
-    maxChars: 120,      // max total characters in preview area
-    targetFlids: [],    // FLIDs/locations for ▽ characters in preview, in insertion order
-};
+// The MCA model (editing, BUSY lock, RECALL, feedback layout) is shared with EDST's D-side MCA
+// (shared/eram-mca.js); each position has its own instance (TI 6110.101 1.2.6.2).
+const mca = EramMca.create({ maxChars: 120, process: (cmd) => processCommand(cmd), render: () => mcaRender() });
 
 // Get the best FLID for a flight: CID (if facility selected) or callsign
 function getFlid(f) {
@@ -6628,137 +6819,17 @@ function getFlid(f) {
     return f.callsign || '';
 }
 
-function mcaInsertChar(ch) {
-    if (mca.text.length >= mca.maxChars && !mca.overstrike) {
-        mca.feedback = [{ type: 'err', text: 'MESSAGE TOO LONG' }];
-        mcaRender();
-        return;
-    }
-    if (mca.overstrike && mca.cursor < mca.text.length) {
-        mca.text = mca.text.substring(0, mca.cursor) + ch + mca.text.substring(mca.cursor + 1);
-    } else {
-        if (mca.text.length >= mca.maxChars) {
-            mca.feedback = [{ type: 'err', text: 'MESSAGE TOO LONG' }];
-            mcaRender();
-            return;
-        }
-        mca.text = mca.text.substring(0, mca.cursor) + ch + mca.text.substring(mca.cursor);
-    }
-    mca.cursor++;
-    mcaRender();
-}
-
-// Insert a target/location ▽ into MCA, storing the FLID or location string
-function mcaInsertTarget(flid) {
-    // Add space separator if needed (not at start, and last char isn't space)
-    if (mca.text.length > 0 && mca.cursor > 0 && mca.text[mca.cursor - 1] !== ' ') {
-        mca.text = mca.text.substring(0, mca.cursor) + ' ' + mca.text.substring(mca.cursor);
-        mca.cursor++;
-    }
-    mca.text = mca.text.substring(0, mca.cursor) + '\u25bd' + mca.text.substring(mca.cursor);
-    mca.targetFlids.push(flid);
-    mca.cursor++;
-    mcaRender();
-}
-
-function mcaBackspace() {
-    if (mca.cursor > 0) {
-        const ch = mca.text[mca.cursor - 1];
-        mca.text = mca.text.substring(0, mca.cursor - 1) + mca.text.substring(mca.cursor);
-        mca.cursor--;
-        // Remove the corresponding FLID if a ▽ was deleted
-        if (ch === '\u25bd') {
-            // Count how many ▼ are before (and including) this position to find the right index
-            let idx = 0;
-            for (let i = 0; i < mca.cursor; i++) {
-                if (mca.text[i] === '\u25bd') idx++;
-            }
-            mca.targetFlids.splice(idx, 1);
-        }
-        mcaRender();
-    }
-}
-
-function mcaDelete() {
-    if (mca.cursor < mca.text.length) {
-        const ch = mca.text[mca.cursor];
-        mca.text = mca.text.substring(0, mca.cursor) + mca.text.substring(mca.cursor + 1);
-        if (ch === '\u25bd') {
-            let idx = 0;
-            for (let i = 0; i < mca.cursor; i++) {
-                if (mca.text[i] === '\u25bd') idx++;
-            }
-            mca.targetFlids.splice(idx, 1);
-        }
-        mcaRender();
-    }
-}
-
-function mcaExecute() {
-    // Resolve ▽ target/location placeholders to actual FLIDs or coordinates
-    let resolved = mca.text;
-    const flids = [...mca.targetFlids];
-    let flidIdx = 0;
-    resolved = resolved.replace(/\u25bd/g, () => flids[flidIdx++] || '');
-    const cmd = resolved.trim();
-    mca.lastCommand = mca.text;
-    mca.text = '';
-    mca.cursor = 0;
-    mca.targetFlids = [];
-    if (!cmd) { mcaRender(); return; }
-    const result = processCommand(cmd);
-    if (result instanceof Promise) {
-        // Async command (e.g., QU) — show pending then update when done
-        mca.feedback = [{ type: 'info', text: 'PROCESSING...' }];
-        mcaRender();
-        result.then(r => { mca.feedback = r.feedback || []; mcaRender(); });
-    } else {
-        mca.feedback = result.feedback || [];
-        mcaRender();
-    }
-}
-
-function mcaClear() {
-    mca.text = '';
-    mca.cursor = 0;
-    mca.feedback = [];
-    mca.targetFlids = [];
-    mcaRender();
-}
-
-function mcaRecall() {
-    mca.text = mca.lastCommand;
-    mca.cursor = mca.text.length;
-    mcaRender();
-}
+const mcaInsertChar = (ch) => mca.insertChar(ch);
+const mcaInsertTarget = (flid) => mca.insertTarget(flid);
+const mcaBackspace = () => mca.backspace();
+const mcaDelete = () => mca.del();
+const mcaExecute = () => mca.execute();
+const mcaClear = () => mca.clear();
+const mcaRecall = () => mca.recall();
 
 function mcaRender() {
-    const previewEl = document.getElementById('mca-preview');
-    const feedbackEl = document.getElementById('mca-feedback');
-
-    // Preview: text with blinking cursor (backtick → ⵔ︎ display)
-    const mcaDisp = t => esc(t).replace(/`/g, '\u2D54\uFE0E');
-    const before = mcaDisp(mca.text.substring(0, mca.cursor));
-    if (mca.overstrike) {
-        // Overstrike: cursor replaces character at position (or shows _ at end)
-        const after = mca.cursor < mca.text.length ? mcaDisp(mca.text.substring(mca.cursor + 1)) : '';
-        previewEl.innerHTML = before + '<span class="mca-cursor">_</span>' + after;
-    } else {
-        // Insert: cursor between characters (thin bar)
-        const after = mcaDisp(mca.text.substring(mca.cursor));
-        previewEl.innerHTML = before + '<span class="mca-cursor">|</span>' + after;
-    }
-
-    // Feedback area
-    if (mca.feedback.length === 0) {
-        feedbackEl.innerHTML = '';
-    } else {
-        feedbackEl.innerHTML = mca.feedback.map(f => {
-            if (f.type === 'ok') return '<span style="color:#44cc44;">\u2713</span> ' + esc(f.text);
-            if (f.type === 'err') return '<span style="color:#cc4444;">\u2717</span> ' + esc(f.text);
-            return esc(f.text);
-        }).join('\n');
-    }
+    document.getElementById('mca-preview').innerHTML = EramMca.previewHtml(mca);
+    document.getElementById('mca-feedback').innerHTML = EramMca.feedbackHtml(mca.feedback);
 }
 
 // ════════════════════════════════════════════════════════════════════════════
@@ -6857,6 +6928,7 @@ function invalidateMarker(gufi) {
     const m = markers.get(gufi);
     if (m) { const el = m.getElement(); if (el) el._lastHash = ''; }
     lastRenderTime = 0;
+    stationFlightData(gufi);
 }
 
 function processCommand(cmd) {
@@ -6919,6 +6991,7 @@ function processCommand(cmd) {
                 if (vciActive.has(f.gufi)) vciActive.delete(f.gufi);
                 else vciActive.add(f.gufi);
                 vciAutoManaged.delete(f.gufi);  // manual // toggle → stop auto-managing this track
+                stationVci(f.gufi);
                 const m4 = markers.get(f.gufi);
                 if (m4) { const el = m4.getElement(); if (el) el._lastHash = ''; }
                 lastRenderTime = 0;
@@ -7053,10 +7126,17 @@ function processCommand(cmd) {
     }
 
     // QF <callsign> — Query Flight plan → show in RA
+    // With the CFR view open the flight plan goes there instead (TI 6110.100 ch. 8);
+    // QF R <FLID> still forces it to the Response Area.
     if (verb === 'QF' && parts.length >= 2) {
-        const cs = parts.slice(1).join('').toUpperCase();
+        const toRa = parts.length >= 3 && parts[1].toUpperCase() === 'R';
+        const cs = (toRa ? parts.slice(2) : parts.slice(1)).join('').toUpperCase();
         const f = findFlight(cs);
         if (f) {
+            if (!toRa && window.EramViews?.isOpen('cfr')) {
+                window.EramViews.cfrAdd(f);
+                return { feedback: [{ type: 'ok', text: 'ACCEPT' }] };
+            }
             showFlightInRA(f);
             return { feedback: [{ type: 'ok', text: 'ACCEPT' }] };
         }
@@ -7081,13 +7161,7 @@ function processCommand(cmd) {
         const arg = parts.slice(1).join('').toUpperCase();
         // Clear forms
         if (arg === 'CLR' || arg === '*') {
-            altFilterLow = 0; altFilterHigh = 999;
-            const lo = document.getElementById('inp-alt-low');
-            const hi = document.getElementById('inp-alt-high');
-            if (lo) lo.value = 0;
-            if (hi) hi.value = 999;
-            saveSettingsToLocalStorage();
-            refreshAltLimButtons();
+            setAltLimits('both', 0, 999);
             return { feedback: [{ type: 'ok', text: 'ACCEPT — ALT LIM CLEARED' }] };
         }
         // QD <lo>B<hi> — both bounds in hundreds of feet
@@ -7101,13 +7175,7 @@ function processCommand(cmd) {
             if (lo < 0 || hi > 999) {
                 return { feedback: [{ type: 'err', text: 'REJECT — LIMITS OUT OF RANGE 000-999' }] };
             }
-            altFilterLow = lo; altFilterHigh = hi;
-            const loEl = document.getElementById('inp-alt-low');
-            const hiEl = document.getElementById('inp-alt-high');
-            if (loEl) loEl.value = lo;
-            if (hiEl) hiEl.value = hi;
-            saveSettingsToLocalStorage();
-            refreshAltLimButtons();
+            setAltLimits('both', lo, hi);
             const fmt = (v) => String(v).padStart(3, '0');
             return { feedback: [{ type: 'ok', text: `ACCEPT — ALT LIM ${fmt(lo)}B${fmt(hi)}` }] };
         }
@@ -7697,7 +7765,6 @@ function processCommand(cmd) {
             if (!f) return { feedback: [{ type: 'err', text: 'FLID NOT STORED' }] };
             if (!isOwnTrack(f)) return rejectNotOwned('ASSIGNED ALT', f);
             const floor = parseInt(blockMatch[1]) * 100;
-            const ceil = parseInt(blockMatch[2]) * 100;
             const blockDisp = blockMatch[1].padStart(3, '0') + 'B' + blockMatch[2].padStart(3, '0');
             localAssignedAlt.set(f.gufi, { feet: floor, rules: null, block: blockDisp, serverVal: f.assignedAltitude ?? null });
             invalidateMarker(f.gufi);
@@ -8296,7 +8363,7 @@ function processCommand(cmd) {
     // ═══════════════════════════════════════════════════════════════════════
     if (verb === 'XX') {
         const args = parts.slice(1).map(s => s.toUpperCase());
-        if (args.length === 0) return { feedback: [{ type: 'err', text: 'XX FAC <id> | XX SEC <sectors> | XX VCI|OFFSET ON|OFF | XX REPLAY [time]' }] };
+        if (args.length === 0) return { feedback: [{ type: 'err', text: 'XX FAC <id> | XX SEC <sectors> | XX VCI|OFFSET|TMU ON|OFF | XX EDST|RESTORE|SHARE|FULL | XX REPLAY [time]' }] };
 
         // XX VCI [ON|OFF] / XX OFFSET [ON|OFF] — the two aftermarket automations,
         // same switches as the sidebar checkboxes. Bare form reports the state.
@@ -8318,6 +8385,32 @@ function processCommand(cmd) {
                 { type: 'ok', text: 'ACCEPT' },
                 { type: 'info', text: label + ' ' + state },
             ] };
+        }
+
+        // Station actions that used to be sidebar buttons (the sidebar is gone; ledger
+        // docs/fidelity/eram.md "Settings sidebar removed"). All ours, not ERAM commands.
+        if (args[0] === 'EDST' || args[0] === 'DSIDE') {
+            if (!window.EramLink) return { feedback: [{ type: 'err', text: 'FUNCTION UNAVAILABLE' }] };
+            EramLink.openPartner(myFacility, stationSector());
+            return { feedback: [{ type: 'ok', text: 'ACCEPT' }, { type: 'info', text: 'D-SIDE OPENED' }] };
+        }
+        if (args[0] === 'RESTORE') {
+            restoreAllBlocks();
+            return { feedback: [{ type: 'ok', text: 'ACCEPT' }, { type: 'info', text: 'BLOCKS RESTORED' }] };
+        }
+        if (args[0] === 'TMU') {
+            const st = args[1];
+            if (st && st !== 'ON' && st !== 'OFF') return { feedback: [{ type: 'err', text: 'FORMAT' }, { type: 'info', text: 'XX TMU ON|OFF' }] };
+            setTmuMode(st ? st === 'ON' : !tmuMode);
+            return { feedback: [{ type: 'ok', text: 'ACCEPT' }, { type: 'info', text: 'TMU ' + (tmuMode ? 'ON' : 'OFF') }] };
+        }
+        if (args[0] === 'SHARE') {
+            shareViewLink();
+            return { feedback: [{ type: 'ok', text: 'ACCEPT' }, { type: 'info', text: 'VIEW LINK COPIED' }] };
+        }
+        if (args[0] === 'FULL') {
+            if (window.EramLink) EramLink.toggleFullscreen();
+            return { feedback: [{ type: 'ok', text: 'ACCEPT' }] };
         }
 
         // XX RP | XX REPLAY  — replay control. Delegates to the shared bar.
@@ -8446,60 +8539,58 @@ function processCommand(cmd) {
 }
 
 function showFlightInRA(f) {
+    if (window.EramLink && !REPLAY_PAGE) EramLink.send('select', { gufi: f.gufi, callsign: f.callsign });
+    // FP readout in the layout of TI 6110.100 Figure 6-5 (Response Area View):
+    //   0020
+    //   A 049 AWE965 A321/Q 2477 467 KPHL E0025 340 T
+    //   KPHL..PTW.PTW320.SARAA.J64.HLC.J80.OAL.MOD3.KSFO
+    // i.e. time; [coral A non-ADS-B] CID ACID type/equip beacon filed-TAS coordination fix,
+    // coordination time, altitude, [cyan T pending reroute]; then the route and remarks.
+    // The figure carries no owning sector (CRC adds one in parentheses; the manual wins).
     const ra = document.getElementById('ra-content');
     const now = new Date();
     const zulu = String(now.getUTCHours()).padStart(2, '0') + String(now.getUTCMinutes()).padStart(2, '0');
-    // getCid() already returns a normalized 3-char CID — pad to 3 (not 4, which re-added a leading 0).
+    const pad3 = v => String(Math.round(v / 100)).padStart(3, '0');
     const cidVal = getCid(f);
     const cid = cidVal ? String(cidVal).padStart(3, '0') : '???';
-    // Sector display: prefix with ARTCC handoff code if different facility
-    const ctrlFac = f.controllingFacility || '';
-    const ctrlSec = f.controllingSector || '??';
-    const sector = (ctrlFac && myFacility && ctrlFac !== myFacility)
-        ? getHandoffCode(ctrlFac) + ctrlSec
-        : ctrlSec;
     const cs = f.callsign || '???';
-    const type = f.aircraftType || '????';
-    const equip = f.equipmentQualifier ? '/' + f.equipmentQualifier : '';
-    const bcn = f.squawk || '????';
-    const spd = f.groundSpeed != null ? String(Math.round(f.groundSpeed)).padStart(4, ' ') : '    ';
-    const aalt = f.blockFloor != null && f.blockCeiling != null
-        ? `${String(Math.round(f.blockFloor / 100)).padStart(3, '0')}B${String(Math.round(f.blockCeiling / 100)).padStart(3, '0')}`
-        : f.assignedVfr
-            ? (f.assignedAltitude != null ? `VFR/${String(Math.round(f.assignedAltitude / 100)).padStart(3, '0')}` : 'VFR')
-            : f.assignedAltitude != null ? String(Math.round(f.assignedAltitude / 100)).padStart(3, '0') : '???';
-    const origin = f.origin || '????';
-    const dest = f.destination || '????';
-    const route = f.route || '';
-    const star = f.star || '';
-    const remarks = f.remarks || '';
+    const type = (f.aircraftType || '????') + (f.equipmentQualifier ? '/' + f.equipmentQualifier : '');
+    const bcn = f.assignedSquawk || f.squawk || '';
+    // Filed true airspeed (FIXM requested speed), not the radar ground speed.
+    const tas = f.requestedSpeed != null ? String(Math.round(f.requestedSpeed)).padStart(3, '0') : '';
+    const alt = f.blockFloor != null && f.blockCeiling != null ? `${pad3(f.blockFloor)}B${pad3(f.blockCeiling)}`
+        : f.assignedVfr ? (f.assignedAltitude != null ? `VFR/${pad3(f.assignedAltitude)}` : 'VFR')
+        : f.assignedAltitude != null ? pad3(f.assignedAltitude) : '';
+    // Coordination fix and time. SFDPS gives the time as ISO; ERAM prints HHMM after a letter.
+    // The figure shows E (estimated). P for a proposed flight is our reading of the convention.
+    const ct = f.coordinationTime ? new Date(f.coordinationTime) : null;
+    const ctStr = ct && !isNaN(ct) ? String(ct.getUTCHours()).padStart(2, '0') + String(ct.getUTCMinutes()).padStart(2, '0') : '';
+    const prefix = (f.flightStatus || '').toUpperCase() === 'PROPOSED' ? 'P' : 'E';
+    const coordFix = f.coordinationFix || f.origin || '';
+    const coord = coordFix ? (ctStr ? `${coordFix} ${prefix}${ctStr}` : coordFix) : '';
+    const dest = f.destination || '';
 
-    // Build route line: route + STAR, append destination if not already present
-    let routeStr = route;
-    if (star) routeStr += (routeStr ? '.' : '') + star;
-    const destUp = dest.toUpperCase();
-    // Check if route already contains destination near the end
-    // Handles: ...KCHO, ...KCHO/2025, ..KCHO (with time/ETA suffixes)
-    const routeUp = routeStr.toUpperCase();
-    const lastToken = routeUp.split(/[.\s]/).filter(Boolean).pop() || '';
-    const containsDest = lastToken === destUp || lastToken.startsWith(destUp + '/');
-    if (routeStr && !containsDest) {
-        routeStr += '.' + dest;
-    } else if (!routeStr) {
-        routeStr = dest;
-    }
+    let routeStr = f.route || '';
+    if (f.star && !routeStr.toUpperCase().includes(f.star.toUpperCase())) routeStr += (routeStr ? '.' : '') + f.star;
+    const lastToken = routeStr.toUpperCase().split(/[.\s]/).filter(Boolean).pop() || '';
+    if (dest && lastToken !== dest.toUpperCase() && !lastToken.startsWith(dest.toUpperCase() + '/')) routeStr += (routeStr ? '.' : '') + dest;
+    // The route has no spaces, so allow a wrap after each separator (zero-width space).
+    const routeWrapped = routeStr.replace(/([./])/g, '$1\u200b');
 
-    // The route is one long, space-less string (fixes joined by . and /), which the RA
-    // box can't wrap on. Insert zero-width spaces after each separator so it wraps at fix
-    // boundaries instead of overflowing; the ZWSPs are invisible and don't shift alignment.
-    const routeWrapped = routeStr.replace(/([./])/g, '$1​');
-
-    let text = `${zulu}\n`;
-    text += `${cid} ${cs}(${sector}) ${type}${equip}\n`;
-    text += `${bcn} ${spd} ${aalt} ${origin}..\n`;
-    text += `${routeWrapped}\n`;
-    if (remarks) text += `${remarks}`;
-    ra.textContent = text;
+    ra.textContent = '';
+    const line = (...parts) => { const d = document.createElement('div'); d.append(...parts); ra.append(d); };
+    const span = (cls, text) => { const e = document.createElement('span'); e.className = cls; e.textContent = text; return e; };
+    line(zulu);
+    const head = [];
+    if (f.adsb === false) head.push(span('ra-nonadsb', 'A'), ' ');   // shown in the RA whatever NONADSB says (6.2)
+    head.push([cid, cs, type, bcn, tas, coord, alt].filter(Boolean).join(' '));
+    // The cyan T (pending TFM reroute) is not drawn: the scope has no reroute data per flight.
+    line(...head);
+    line(routeWrapped);
+    // SFDPS starts the remarks with a "|" separator (51 of 53 sampled 2026-12-21); it is not
+    // part of the text, so every "|" reads as a space, as on the FDIO strip.
+    const rmk = String(f.remarks || '').replace(/\|/g, ' ').replace(/\s+/g, ' ').trim();
+    if (rmk) line(rmk);
 }
 
 // ════════════════════════════════════════════════════════════════════════════
@@ -8523,6 +8614,10 @@ document.addEventListener('keydown', e => {
     const ae = document.activeElement;
     const tag = ae?.tagName;
     if ((tag === 'INPUT' || tag === 'SELECT' || tag === 'TEXTAREA') && ae !== mcaMobileInput) return;
+
+    // Typing goes to the MCA, which comes to the top of the view stack (101 1.3.3).
+    if (!e.ctrlKey && !e.altKey && !e.metaKey && (e.key.length === 1 || e.key === 'Enter' || e.key === 'Backspace'))
+        raiseView(document.getElementById('mca'));
 
     // Escape → clear MCA
     if (e.key === 'Escape') { clearFindMarker(); mcaClear(); closeFieldMenu(); e.preventDefault(); return; }
@@ -8778,7 +8873,7 @@ function layoutMcaRa() {
         if (ra.dataset.homePos) {
             try { applyStoredAnchor(ra, JSON.parse(ra.dataset.homePos)); } catch (e) {}
         }
-        clampBox(ra);               // bounds + push away from the MCA
+        clampBox(ra);               // keep it inside the display and off the MCA
         return;
     }
     // Undragged default: right-aligned with the MCA and sitting directly on
@@ -8908,6 +9003,119 @@ window.addEventListener('resize', () => {
 
 setupBoxDrag(document.getElementById('mca'));
 setupBoxDrag(document.getElementById('ra'));
+
+// MCA and RA never overlap (owner's rule 2026-12-21; the manual is silent). A drag is pushed
+// clear in clampBox; this also catches either view growing into the other (new RA lines, WIDTH,
+// FONT, PA LINES), by moving the RA clear of the MCA.
+function keepMcaRaApart() {
+    const mca = document.getElementById('mca'), ra = document.getElementById('ra');
+    if (!mca || !ra || ra.offsetParent === null || mca.offsetParent === null || _boxDragging) return;
+    const a = mca.getBoundingClientRect(), b = ra.getBoundingClientRect();
+    if (a.width && b.width && a.left < b.right && b.left < a.right && a.top < b.bottom && b.top < a.bottom) clampBox(ra);
+}
+if (typeof ResizeObserver === 'function') {
+    const ro = new ResizeObserver(() => requestAnimationFrame(keepMcaRaApart));
+    ro.observe(document.getElementById('mca'));
+    ro.observe(document.getElementById('ra'));
+}
+
+// ── View stack (TI 6110.101 2.3, 1.2.6.3; TI 6110.100 6.2) ──────────────
+// ERAM views overlap freely and sit in one stack: a click in a view raises it, the RA is
+// raised when a message is written to it, and the MCA when a key is typed into it. Nothing is
+// pinned on top. Views stay inside the situation display (clampBox) but may cover toolbars.
+// z-index runs 1000 + stack position, below pop-up menus (1100).
+const _viewStack = [];
+function raiseView(el) {
+    if (!el) return;
+    const i = _viewStack.indexOf(el);
+    if (i >= 0) _viewStack.splice(i, 1);
+    _viewStack.push(el);
+    _viewStack.forEach((v, k) => { v.style.zIndex = String(1000 + k); });
+}
+function stackView(el) {
+    if (!el || _viewStack.includes(el)) return;
+    _viewStack.unshift(el);
+    _viewStack.forEach((v, k) => { v.style.zIndex = String(1000 + k); });
+    el.addEventListener('mousedown', () => raiseView(el), true);
+}
+stackView(document.getElementById('mca'));
+stackView(document.getElementById('ra'));
+new MutationObserver(() => {
+    const rc = document.getElementById('ra-content');
+    if (rc && rc.textContent.trim()) raiseView(document.getElementById('ra'));
+}).observe(document.getElementById('ra-content'), { childList: true, characterData: true, subtree: true });
+
+// ── MCA and RA view menus (TI 6110.100 6.1.1, Fig 6-2; 6.2, Fig 6-6) ──
+// Middle-click either view for its menu. WIDTH switches 30/50 (MCA) or 25/50 (RA); FONT 1-3 and
+// BRIGHT 0-100 (steps of 2) go down on a left click and up on a middle click; PA LINES (MCA) the
+// same; CLEAR (RA) empties the RA. Sizes and defaults are shared with the EDST (EramMca.viewStyle).
+const _mcaRaView = (() => {
+    const KEY = 'eram-mcara-view';
+    let cfg;
+    try { cfg = JSON.parse(localStorage.getItem(KEY) || 'null'); } catch { cfg = null; }
+    cfg = {
+        mca: Object.assign({}, EramMca.VIEW_DEFAULTS.mca, cfg && cfg.mca),
+        ra: Object.assign({}, EramMca.VIEW_DEFAULTS.ra, cfg && cfg.ra),
+    };
+    const mcaEl = document.getElementById('mca'), raEl = document.getElementById('ra');
+    function apply() {
+        const ms = EramMca.viewStyle(cfg.mca), rs = EramMca.viewStyle(cfg.ra);
+        Object.assign(mcaEl.style, { fontSize: ms.fontSize, width: ms.width, filter: ms.filter });
+        document.getElementById('mca-preview').style.minHeight = ms.paMinHeight;
+        Object.assign(raEl.style, { fontSize: rs.fontSize, width: rs.width, maxWidth: 'calc(100vw - 60px)', filter: rs.filter });
+        scheduleBoxLayout();
+    }
+    function save() { try { localStorage.setItem(KEY, JSON.stringify(cfg)); } catch { /* private mode */ } }
+    let menu = null, menuFor = null;
+    function close() { if (menu) menu.remove(); menu = null; menuFor = null; }
+    function rows(id) {
+        const c = cfg[id];
+        const out = [];
+        if (id === 'mca') out.push({ label: `PA LINES ${c.paLines}`, step: (d) => { c.paLines = Math.max(2, Math.min(30, c.paLines + d)); } });
+        const ws = id === 'mca' ? [30, 50] : [25, 50];
+        out.push({ label: `WIDTH ${c.width}`, step: () => { c.width = c.width === ws[0] ? ws[1] : ws[0]; } });
+        out.push({ label: `FONT ${c.font}`, step: (d) => { c.font = Math.max(1, Math.min(3, c.font + d)); } });
+        out.push({ label: `BRIGHT ${c.bright}`, step: (d) => { c.bright = Math.max(0, Math.min(100, c.bright + 2 * d)); } });
+        if (id === 'ra') out.push({ label: 'CLEAR', step: () => { document.getElementById('ra-content').textContent = ''; } });
+        return out;
+    }
+    function open(id, x, y) {
+        close();
+        menuFor = id;
+        menu = document.createElement('div');
+        menu.className = 'mcara-vmenu';
+        const draw = () => {
+            menu.innerHTML = `<div class="mcara-vmenu-title"><span>${id === 'mca' ? 'MCA' : 'RA'}</span><span class="mcara-vmenu-x">X</span></div>`
+                + rows(id).map((r, i) => `<div class="mcara-vmenu-row" data-i="${i}">${r.label}</div>`).join('');
+        };
+        draw();
+        const act = (e, d) => {
+            if (e.target.closest('.mcara-vmenu-x')) { close(); return; }
+            const row = e.target.closest('.mcara-vmenu-row');
+            if (!row) return;
+            rows(id)[+row.dataset.i].step(d);
+            save(); apply(); draw();
+        };
+        menu.addEventListener('mousedown', (e) => { e.stopPropagation(); if (e.button === 1) e.preventDefault(); });
+        menu.addEventListener('click', (e) => { e.stopPropagation(); act(e, -1); });
+        menu.addEventListener('auxclick', (e) => { if (e.button !== 1) return; e.preventDefault(); e.stopPropagation(); act(e, 1); });
+        document.body.appendChild(menu);
+        const r = menu.getBoundingClientRect();
+        menu.style.left = Math.max(0, Math.min(innerWidth - r.width, x)) + 'px';
+        menu.style.top = Math.max(0, Math.min(innerHeight - r.height, y)) + 'px';
+    }
+    for (const [id, el] of [['mca', mcaEl], ['ra', raEl]]) {
+        el.addEventListener('mousedown', (e) => { if (e.button === 1) e.preventDefault(); });
+        el.addEventListener('auxclick', (e) => {
+            if (e.button !== 1) return;
+            e.preventDefault(); e.stopPropagation();
+            if (menuFor === id) close(); else open(id, e.clientX, e.clientY);
+        });
+    }
+    document.addEventListener('mousedown', (e) => { if (menu && !menu.contains(e.target)) close(); });
+    apply();
+    return { apply, close, cfg };
+})();
 // Either box changing size (new RA readout, wrapped MCA feedback, UI scale
 // change, box hidden/shown) re-runs the layout.
 if (window.ResizeObserver) {
@@ -8921,6 +9129,7 @@ setupBoxDrag(document.getElementById('altim-menu'), document.getElementById('alt
 setupBoxDrag(document.getElementById('wx-menu'), document.getElementById('wx-menu-title'));
 setupBoxDrag(document.getElementById('beacon-menu'), document.getElementById('beacon-menu-title'));
 setupBoxDrag(document.getElementById('crr-menu'), document.getElementById('crr-menu-title'));
+['altim-menu', 'wx-menu', 'crr-menu'].forEach((id) => stackView(document.getElementById(id)));
 
 // Point-out menu: close button (left + middle click)
 document.getElementById('po-menu-close').addEventListener('click', (e) => {
@@ -9508,6 +9717,7 @@ document.getElementById('checklist-menu-body').addEventListener('click', (e) => 
 });
 
 setupBoxDrag(document.getElementById('checklist-menu'), document.getElementById('checklist-menu-title'));
+stackView(document.getElementById('checklist-menu'));
 
 // Close checklist when clicking outside
 document.addEventListener('mousedown', e => {
@@ -9519,6 +9729,7 @@ document.addEventListener('mousedown', e => {
 // Zulu Time View
 // ════════════════════════════════════════════════════════════════════════════
 setupBoxDrag(document.getElementById('time-view'));
+stackView(document.getElementById('time-view'));
 // During replay the clock shows the REPLAY time (Zulu), so it matches what's on the scope;
 // it tracks replayCurrentTime (which freezes when paused). Live shows wall-clock Zulu.
 function clockNow() {
@@ -10064,7 +10275,7 @@ try {
     const _fac = (_q.get('facility') || _q.get('fac') || '').trim().toUpperCase();
     if (_fac) {
         myFacility = _fac;
-        const _secs = (_q.get('sectors') || _q.get('sector') || '').split(',').map(s => s.trim()).filter(Boolean);
+        const _secs = (_q.get('sectors') || _q.get('sector') || _q.get('sec') || '').split(',').map(s => s.trim()).filter(Boolean);
         mySectors = new Set(_secs);
         facilityOnly = false;
         saveSettingsToLocalStorage();
@@ -10082,6 +10293,125 @@ try {
 rebuildFacilityDropdown();
 rebuildSectorCheckboxes();
 
+// ════════════════════════════════════════════════════════════════════════════
+// Station link: this scope (R-side) and an EDST (D-side) open in another window of the same
+// browser work as one sector (shared/eram-link.js). What crosses follows TI 6110.100/101: the
+// sector position, and the on-frequency (VCI) state, which the RA manual says the ACL shows when
+// the radar controller sets it on the FDB (6110.101 3.1.3.1). Selections, QU routes and
+// highlights stay at their own position, as in both manuals. Auto-following the other window's
+// sector is ours (real positions sign on separately, 6110.100 1.4.8).
+// ════════════════════════════════════════════════════════════════════════════
+function stationSector() {
+    if (!mySectors.size) return '';
+    return [...mySectors].sort((a, b) => (parseInt(a, 10) || 0) - (parseInt(b, 10) || 0) || a.localeCompare(b))[0];
+}
+function stationAnnounce(force) {
+    if (!window.EramLink || REPLAY_PAGE) return;
+    const sec = stationSector();
+    if (myFacility && sec) EramLink.announce(myFacility, sec, force);
+}
+function stationVci(gufi) {
+    if (!window.EramLink) return;
+    const f = flights.get(gufi);
+    EramLink.send('vci', { gufi, callsign: f ? f.callsign : null, on: vciActive.has(gufi) });
+}
+function stationFind(m) {
+    if (m.gufi && flights.has(m.gufi)) return flights.get(m.gufi);
+    if (!m.callsign) return null;
+    for (const f of flights.values()) if (f.callsign === m.callsign && isVisible(f)) return f;
+    return null;
+}
+if (window.EramLink && !REPLAY_PAGE) {
+    EramLink.on('position', (m) => {
+        const norm = EramLink.normSec;
+        const known = knownFacilities.has(m.fac) ? [...knownFacilities.get(m.fac)] : [];
+        const sec = known.find(s => norm(s) === m.sec) || m.sec.padStart(2, '0');
+        if (myFacility === m.fac && mySectors.has(sec)) { stationSendVci(); return; }
+        if (myFacility !== m.fac) {
+            const facSelect = document.getElementById('sel-facility');
+            if (![...facSelect.options].some(o => o.value === m.fac)) {
+                const o = document.createElement('option'); o.value = o.textContent = m.fac; facSelect.appendChild(o);
+            }
+            facSelect.value = m.fac;
+            facSelect.dispatchEvent(new Event('change'));
+        } else {
+            for (const s of [...mySectors]) demoteSectorFlights(s);
+            mySectors.clear();
+        }
+        mySectors.add(sec);
+        purgeStaleWasOwnOrHo();
+        rebuildSectorCheckboxes();
+        invalidateAllMarkers();
+        saveSettingsToLocalStorage();
+        stationSendVci();
+    });
+    EramLink.on('hello', () => { stationAnnounce(true); stationSendVci(); stationSendFlightData(); });
+    // Heading/speed and point-out acknowledgment entered at the D-side (shared flight data).
+    EramLink.on('fdata', (m) => {
+        const f = stationFind(m);
+        if (!f) return;
+        const hsf = hsfData.get(f.gufi) || { heading: null, speed: null, freeText: null };
+        hsf.heading = m.h || null; hsf.speed = m.s || null;
+        if (hsf.heading || hsf.speed || hsf.freeText) { hsfData.set(f.gufi, hsf); hsfShowMap.add(f.gufi); }
+        else { hsfData.delete(f.gufi); hsfShowMap.delete(f.gufi); }
+        if (m.poAck) pointoutAcked.add(f.gufi);
+        stationSent.set(f.gufi, stationSig(f.gufi));
+        invalidateMarker(f.gufi);
+    });
+    // Optional links (ours; switched on in EDST's Options Menu): a D-side trial plan drawn
+    // dashed on the scope.
+    EramLink.on('trial', (m) => {
+        if (stationTrialLayer) { map.removeLayer(stationTrialLayer); stationTrialLayer = null; }
+        const pts = (m.pts || []).filter(p => p && p[0] != null && p[1] != null);
+        if (pts.length < 2) return;
+        stationTrialLayer = L.layerGroup([
+            L.polyline(pts.map(p => [p[0], p[1]]), { color: '#d0d0d0', weight: 1, dashArray: '6 6', interactive: false }),
+            L.marker(pts[pts.length - 1].slice(0, 2), { interactive: false, icon: L.divIcon({ className: 'dside-trial-lbl', html: esc(m.id || ''), iconSize: null }) }),
+        ]).addTo(map);
+    });
+    // A flight picked at the D-side marks nothing here: selections are per position (owner's
+    // call 2026-12-21, "keep it real").
+    EramLink.on('vci', (m) => {
+        const f = stationFind(m);
+        if (!f) return;
+        if (m.on) vciActive.add(f.gufi); else vciActive.delete(f.gufi);
+        vciAutoManaged.delete(f.gufi);
+        invalidateMarker(f.gufi);
+        lastRenderTime = 0;
+    });
+    stationAnnounce();
+}
+// Shared flight data (TI 6110.101 / 6110.100: the R and D positions share heading/speed and
+// point-out acknowledgment): sent when a flight's entry changes. invalidateMarker() runs after
+// every such change, so it is the one hook; the signature keeps unchanged flights quiet.
+const stationSent = new Map();   // gufi -> last signature sent or received
+let stationTrialLayer = null;
+const stationHs = v => v ? String(v).replace(/^[HS](?=\d)/, '') : null;
+function stationSig(gufi) {
+    const h = hsfData.get(gufi);
+    return `${stationHs(h && h.heading) || ''}/${stationHs(h && h.speed) || ''}/${pointoutAcked.has(gufi) ? 1 : 0}`;
+}
+function stationFlightData(gufi, force) {
+    if (!window.EramLink || REPLAY_PAGE || !gufi) return;
+    const sig = stationSig(gufi);
+    if (!force && (stationSent.get(gufi) || '//0') === sig) return;
+    stationSent.set(gufi, sig);
+    const f = flights.get(gufi);
+    const h = hsfData.get(gufi);
+    EramLink.send('fdata', { gufi, callsign: f ? f.callsign : null,
+        h: stationHs(h && h.heading), s: stationHs(h && h.speed), poAck: pointoutAcked.has(gufi) });
+}
+function stationSendFlightData() {
+    for (const g of new Set([...hsfData.keys(), ...pointoutAcked])) stationFlightData(g, true);
+}
+// The whole on-frequency list, for a D-side that has just signed on.
+function stationSendVci() {
+    if (!window.EramLink) return;
+    const list = [];
+    for (const g of vciActive) { const f = flights.get(g); list.push({ gufi: g, callsign: f ? f.callsign : null }); }
+    EramLink.send('vcistate', { list });
+}
+
 // Save map position/zoom on pan/zoom (debounced)
 let _mapSaveTimer = null;
 map.on('moveend', () => {
@@ -10092,10 +10422,6 @@ map.on('moveend', () => {
 window.idleOnPause = () => { if (_ws) { _ws.onclose = null; _ws.close(); _ws = null; } };
 window.idleOnResume = () => { connectWs(); };
 
-document.getElementById('cmd-help-btn').onclick = () => {
-    const p = document.getElementById('cmd-help-popup');
-    p.style.display = p.style.display === 'block' ? 'none' : 'block';
-};
 document.getElementById('numpad-inverted').addEventListener('change', saveSettingsToLocalStorage);
 
 // ════════════════════════════════════════════════════════════════════════════
@@ -10103,11 +10429,6 @@ document.getElementById('numpad-inverted').addEventListener('change', saveSettin
 // ════════════════════════════════════════════════════════════════════════════
 (function () {
 
-// ── Helper: approximate range NM from zoom ──
-function zoomToRange(z) {
-    // At zoom 6 ~300nm, zoom 10 ~20nm. Rough: 40000 / 2^zoom
-    return Math.round(40000 / Math.pow(2, z));
-}
 
 // ── Helper: get current value from an existing control ──
 function getSelectVal(id) {
@@ -10158,21 +10479,14 @@ const TB_MASTER = {
     id: 'master',
     rows: [
         [
-            toggle('DRAW', {
-                isOn: () => false,
-                onToggle: () => {},
-            }),
+            // TI 6110.100 Table 2-3: DRAW opens the Draw menu (5.2, 5.3, 5.5).
+            menu('DRAW', 'draw'),
             menu('ATC\nTOOLS', 'atc-tools'),
-            toggle('AB\nSETTING', {
-                isOn: () => false,
-                onToggle: () => {},
-            }),
-            incdec('RANGE', {
+            // 3.1: RANGE shows the current range and opens the Range View.
+            menu('RANGE', 'range', {
                 cls: 'tb-dark',
-                getValue: () => zoomToRange(map.getZoom()),
+                getValue: () => Math.round(getRangeNm()),
                 formatValue: v => String(v),
-                onDec: () => map.zoomOut(1),  // left-click = zoom out (more range)
-                onInc: () => map.zoomIn(1),   // middle-click = zoom in (less range)
             }),
             menu('CURSOR', 'cursor'),
             menu('BRIGHT', 'bright'),
@@ -10199,47 +10513,24 @@ const TB_MASTER = {
         [
             menu('VIEWS', 'views'),
             menu('CHECK\nLISTS', 'check-lists'),
-            toggle('COMMAND\nMENUS', {
-                isOn: () => false,
-                onToggle: () => {},
-            }),
+            // Table 2-3: opens the Command Menus. Not built; CRC: not simulated.
+            nosim('COMMAND\nMENUS'),
             menu('MAP', 'geomap'),
-            incdec('ALT LIM', {
+            // Altitude Limits Filter Menu (CRC; TI 6110.100 App. A): the shared limit, or
+            // XXXXXXX when the Targets and LDB limits differ.
+            menu('ALT LIM', 'alt-lim', {
                 cls: 'tb-dark',
-                // ERAM "ALT LIM" displays the current limit, or XXXXXXX when
-                // Target and LDB filters disagree (CRC §Toolbars). We carry a
-                // single filter, so always render the combined LLLBUUU value.
-                getValue: () => {
-                    const lo = (altFilterLow|0).toString().padStart(3, '0');
-                    const hi = (altFilterHigh|0).toString().padStart(3, '0');
-                    return lo + 'B' + hi;
-                },
+                getValue: () => altLimDisplay(),
                 formatValue: v => v,
-                // Middle/right-click clears the filter.
-                onDec: () => {
-                    altFilterLow = 0; altFilterHigh = 999;
-                    const lo = document.getElementById('inp-alt-low');
-                    const hi = document.getElementById('inp-alt-high');
-                    if (lo) lo.value = 0;
-                    if (hi) hi.value = 999;
-                    saveSettingsToLocalStorage();
-                    refreshAltLimButtons();
-                },
-                // Left-click pre-fills the MCA with "QD " so the controller
-                // can finish typing limits (e.g. QD 100B230) and Enter.
-                onInc: () => {
-                    const mca = document.getElementById('mca-mobile-input');
-                    if (mca) {
-                        mca.value = 'QD ';
-                        mca.focus();
-                        mca.dispatchEvent(new Event('input', { bubbles: true }));
-                    }
-                },
             }),
             menu('RADAR\nFILTER', 'radar-filter'),
-            toggle('PREFSET', {
-                isOn: () => false,
-                onToggle: () => {},
+            // Table 2-3 PREF SET menu (5.1).
+            cmd('PREFSET', {
+                cls: 'tb-dark',
+                onCmd: (key) => {
+                    const ent = tbElements.get(key);
+                    if (ent && window.EramPrefSet) EramPrefSet.toggle(ent.el);
+                },
             }),
             cmd('DELETE\nTEAROFF', {
                 cls: 'tb-teal',
@@ -10271,16 +10562,14 @@ const TB_ATC_TOOLS = {
     id: 'atc-tools',
     rows: [
         [
+            // TI 6110.100 2.2: display or suppress the CRR fix data (CRC: "displays CRR fixes").
             toggle('CRR FIX', {
                 cls: 'tb-toggle-gray',
-                isOn: () => false,
-                onToggle: () => {},
+                isOn: () => crrFixShow,
+                onToggle: (on) => { crrFixShow = on; drawOverlay(); },
             }),
-            toggle('SPEED\nADVSRY', {
-                cls: 'tb-toggle-gray',
-                isOn: () => false,
-                onToggle: () => {},
-            }),
+            // GIM-S speed advisories are not on any feed. CRC: not simulated.
+            nosim('SPEED\nADVSRY'),
             menu('WX', 'weather'),
         ],
     ],
@@ -10291,7 +10580,8 @@ const TB_WEATHER = {
     parentMenu: 'atc-tools',
     rows: [
         [
-            incdec('NX 000', { cls: 'tb-green', getValue: () => '600', formatValue: v => v, onDec: () => {}, onInc: () => {} }),
+            // NEXRAD here is a composite image with no altitude strata (NX ddd ddd).
+            nosim('NX 000\n600'),
             incdec('NX LVL', {
                 cls: 'tb-green',
                 getValue: () => nxlvlLabel(getSelectVal('sel-nxlvl')),
@@ -10311,21 +10601,10 @@ const TB_WEATHER = {
             }),
         ],
         [
-            toggle('WX1', {
-                cls: 'tb-toggle-gray',
-                isOn: () => false,
-                onToggle: () => {},
-            }),
-            toggle('WX2', {
-                cls: 'tb-toggle-gray',
-                isOn: () => false,
-                onToggle: () => {},
-            }),
-            toggle('WX3', {
-                cls: 'tb-toggle-gray',
-                isOn: () => false,
-                onToggle: () => {},
-            }),
+            // ATC weather (WX1-3) is radar-processor data that SWIM does not publish.
+            nosim('WX1'),
+            nosim('WX2'),
+            nosim('WX3'),
         ],
     ],
 };
@@ -10345,15 +10624,11 @@ const TB_VIEWS = {
                     }
                 },
             }),
-            toggle('AUTO HO\nINHIB', {
-                cls: 'tb-toggle-gray',
-                isOn: () => false,
-                onToggle: () => {},
-            }),
+            nosim('AUTO HO\nINHIB'),
             toggle('CFR', {
                 cls: 'tb-toggle-gray',
-                isOn: () => false,
-                onToggle: () => {},
+                isOn: () => !!window.EramViews?.isOpen('cfr'),
+                onToggle: () => window.EramViews?.toggle('cfr'),
             }),
             toggle('CODE', {
                 cls: 'tb-toggle-gray',
@@ -10368,24 +10643,12 @@ const TB_VIEWS = {
             }),
             toggle('CONFLCT\nALERT', {
                 cls: 'tb-toggle-gray',
-                isOn: () => false,
-                onToggle: () => {},
+                isOn: () => !!window.EramViews?.isOpen('ca'),
+                onToggle: () => window.EramViews?.toggle('ca'),
             }),
-            toggle('CPDLC\nADV', {
-                cls: 'tb-toggle-gray',
-                isOn: () => false,
-                onToggle: () => {},
-            }),
-            toggle('CPDLC\nHIST', {
-                cls: 'tb-toggle-gray',
-                isOn: () => false,
-                onToggle: () => {},
-            }),
-            toggle('CPDLC\nTOC SET', {
-                cls: 'tb-toggle-gray',
-                isOn: () => false,
-                onToggle: () => {},
-            }),
+            nosim('CPDLC\nADV'),
+            nosim('CPDLC\nHIST'),
+            nosim('CPDLC\nTOC SET'),
             toggle('CRR', {
                 cls: 'tb-toggle-gray',
                 isOn: () => crrMenuOpen,
@@ -10401,44 +10664,28 @@ const TB_VIEWS = {
         [
             toggle('DEPT\nLIST', {
                 cls: 'tb-toggle-gray',
-                isOn: () => false,
-                onToggle: () => {},
+                isOn: () => !!window.EramViews?.isOpen('dept'),
+                onToggle: () => window.EramViews?.toggle('dept'),
             }),
-            toggle('FLIGHT\nEVENT', {
-                cls: 'tb-toggle-gray',
-                isOn: () => false,
-                onToggle: () => {},
-            }),
-            toggle('GROUP\nSUP', {
-                cls: 'tb-toggle-gray',
-                isOn: () => false,
-                onToggle: () => {},
-            }),
+            nosim('FLIGHT\nEVENT'),
+            nosim('GROUP\nSUP'),
             toggle('HOLD\nLIST', {
                 cls: 'tb-toggle-gray',
-                isOn: () => false,
-                onToggle: () => {},
+                isOn: () => !!window.EramViews?.isOpen('hold'),
+                onToggle: () => window.EramViews?.toggle('hold'),
             }),
             toggle('INBND\nLIST', {
                 cls: 'tb-toggle-gray',
-                isOn: () => false,
-                onToggle: () => {},
+                isOn: () => !!window.EramViews?.isOpen('inbnd'),
+                onToggle: () => window.EramViews?.toggle('inbnd'),
             }),
             toggle('MRP\nLIST', {
                 cls: 'tb-toggle-gray',
-                isOn: () => false,
-                onToggle: () => {},
+                isOn: () => !!window.EramViews?.isOpen('mrp'),
+                onToggle: () => window.EramViews?.toggle('mrp'),
             }),
-            toggle('SSA\nFILTER', {
-                cls: 'tb-toggle-gray',
-                isOn: () => false,
-                onToggle: () => {},
-            }),
-            toggle('UA', {
-                cls: 'tb-toggle-gray',
-                isOn: () => false,
-                onToggle: () => {},
-            }),
+            nosim('SAA\nFILTER'),   // TI 6110.100 Table 2-4 (CRC spells it SSA)
+            nosim('UA'),
             toggle('WX\nREPORT', {
                 cls: 'tb-toggle-gray',
                 isOn: () => weatherMenuOpen,
@@ -10496,27 +10743,18 @@ const TB_CURSOR = {
     id: 'cursor',
     rows: [
         [
-            incdec('SPEED', {
-                cls: 'tb-green',
-                getValue: () => 0,
-                formatValue: v => v,
-                onDec: () => {},
-                onInc: () => {},
-            }),
+            // TI 6110.100 5.4: trackball speed 1-3. A browser cannot change the pointer speed.
+            nosim('SPEED'),
             incdec('SIZE', {
                 cls: 'tb-green',
                 getValue: () => tbState.cursorSize,
                 formatValue: v => String(v),
-                onDec: () => { tbState.cursorSize = Math.max(1, tbState.cursorSize - 1); },
-                onInc: () => { tbState.cursorSize = Math.min(5, tbState.cursorSize + 1); },
+                // TI 6110.100 5.4: 1 (smallest) to 5 (largest), visibly resizing the cursor.
+                onDec: () => { tbState.cursorSize = Math.max(1, tbState.cursorSize - 1); updateCursorBrightness(); saveSettingsToLocalStorage(); },
+                onInc: () => { tbState.cursorSize = Math.min(5, tbState.cursorSize + 1); updateCursorBrightness(); saveSettingsToLocalStorage(); },
             }),
-            incdec('VOLUME', {
-                cls: 'tb-green',
-                getValue: () => 0,
-                formatValue: v => v,
-                onDec: () => {},
-                onInc: () => {},
-            }),
+            // TI 6110.100 5.4: alarm tone volume 0-5. The scope plays no tones; CRC: not simulated.
+            nosim('VOLUME'),
         ],
     ],
 };
@@ -10587,19 +10825,19 @@ const TB_BRIGHT = {
         [
             menu('MAP\nBRIGHT', 'map-bright', { cls: 'tb-blue' }),
             nosim('CPDLC', { cls: 'tb-blue' }),
-            incdec('BCKGRD', { cls: 'tb-green', getValue: () => tbState.bright.bckgrd, formatValue: v => v, onDec: () => { scopeBckgrd = Math.max(0, scopeBckgrd - 1); tbState.bright.bckgrd = scopeBckgrd; updateScopeBackground(); saveSettingsToLocalStorage(); }, onInc: () => { scopeBckgrd = Math.min(100, scopeBckgrd + 1); tbState.bright.bckgrd = scopeBckgrd; updateScopeBackground(); saveSettingsToLocalStorage(); } }),
-            incdec('CURSOR', { cls: 'tb-green', getValue: () => tbState.bright.cursor, formatValue: v => v, onDec: () => { tbState.bright.cursor = Math.max(0, tbState.bright.cursor - 1); updateCursorBrightness(); saveSettingsToLocalStorage(); }, onInc: () => { tbState.bright.cursor = Math.min(100, tbState.bright.cursor + 1); updateCursorBrightness(); saveSettingsToLocalStorage(); } }),
-            incdec('TEXT', { cls: 'tb-green', getValue: () => tbState.bright.text, formatValue: v => v, onDec: () => { tbState.bright.text = Math.max(0, tbState.bright.text - 1); updateTextBrightness(); saveSettingsToLocalStorage(); }, onInc: () => { tbState.bright.text = Math.min(100, tbState.bright.text + 1); updateTextBrightness(); saveSettingsToLocalStorage(); } }),
-            incdec('PR TGT', { cls: 'tb-green', getValue: () => tbState.bright.prTgtr, formatValue: v => v, onDec: () => { tbState.bright.prTgtr = Math.max(0, tbState.bright.prTgtr - 1); updatePrTgtBrightness(); saveSettingsToLocalStorage(); }, onInc: () => { tbState.bright.prTgtr = Math.min(100, tbState.bright.prTgtr + 1); updatePrTgtBrightness(); saveSettingsToLocalStorage(); } }),
-            incdec('UNP TGT', { cls: 'tb-green', getValue: () => tbState.bright.unpTgt, formatValue: v => v, onDec: () => { tbState.bright.unpTgt = Math.max(0, tbState.bright.unpTgt - 1); updateUnpTgtBrightness(); saveSettingsToLocalStorage(); }, onInc: () => { tbState.bright.unpTgt = Math.min(100, tbState.bright.unpTgt + 1); updateUnpTgtBrightness(); saveSettingsToLocalStorage(); } }),
-            incdec('PR HST', { cls: 'tb-green', getValue: () => tbState.bright.prHist, formatValue: v => v, onDec: () => { tbState.bright.prHist = Math.max(0, tbState.bright.prHist - 1); updatePrHistBrightness(); saveSettingsToLocalStorage(); }, onInc: () => { tbState.bright.prHist = Math.min(100, tbState.bright.prHist + 1); updatePrHistBrightness(); saveSettingsToLocalStorage(); } }),
-            incdec('UNP HST', { cls: 'tb-green', getValue: () => tbState.bright.unpHist, formatValue: v => v, onDec: () => { tbState.bright.unpHist = Math.max(0, tbState.bright.unpHist - 1); updateUnpHistBrightness(); saveSettingsToLocalStorage(); }, onInc: () => { tbState.bright.unpHist = Math.min(100, tbState.bright.unpHist + 1); updateUnpHistBrightness(); saveSettingsToLocalStorage(); } }),
+            incdec('BCKGRD', { cls: 'tb-green', getValue: () => tbState.bright.bckgrd, formatValue: v => v, onDec: () => { scopeBckgrd = Math.max(0, scopeBckgrd - 2); tbState.bright.bckgrd = scopeBckgrd; updateScopeBackground(); saveSettingsToLocalStorage(); }, onInc: () => { scopeBckgrd = Math.min(100, scopeBckgrd + 2); tbState.bright.bckgrd = scopeBckgrd; updateScopeBackground(); saveSettingsToLocalStorage(); } }),
+            incdec('CURSOR', { cls: 'tb-green', getValue: () => tbState.bright.cursor, formatValue: v => v, onDec: () => { tbState.bright.cursor = Math.max(0, tbState.bright.cursor - 2); updateCursorBrightness(); saveSettingsToLocalStorage(); }, onInc: () => { tbState.bright.cursor = Math.min(100, tbState.bright.cursor + 2); updateCursorBrightness(); saveSettingsToLocalStorage(); } }),
+            incdec('TEXT', { cls: 'tb-green', getValue: () => tbState.bright.text, formatValue: v => v, onDec: () => { tbState.bright.text = Math.max(0, tbState.bright.text - 2); updateTextBrightness(); saveSettingsToLocalStorage(); }, onInc: () => { tbState.bright.text = Math.min(100, tbState.bright.text + 2); updateTextBrightness(); saveSettingsToLocalStorage(); } }),
+            incdec('PR TGT', { cls: 'tb-green', getValue: () => tbState.bright.prTgtr, formatValue: v => v, onDec: () => { tbState.bright.prTgtr = Math.max(0, tbState.bright.prTgtr - 2); updatePrTgtBrightness(); saveSettingsToLocalStorage(); }, onInc: () => { tbState.bright.prTgtr = Math.min(100, tbState.bright.prTgtr + 2); updatePrTgtBrightness(); saveSettingsToLocalStorage(); } }),
+            incdec('UNP TGT', { cls: 'tb-green', getValue: () => tbState.bright.unpTgt, formatValue: v => v, onDec: () => { tbState.bright.unpTgt = Math.max(0, tbState.bright.unpTgt - 2); updateUnpTgtBrightness(); saveSettingsToLocalStorage(); }, onInc: () => { tbState.bright.unpTgt = Math.min(100, tbState.bright.unpTgt + 2); updateUnpTgtBrightness(); saveSettingsToLocalStorage(); } }),
+            incdec('PR HST', { cls: 'tb-green', getValue: () => tbState.bright.prHist, formatValue: v => v, onDec: () => { tbState.bright.prHist = Math.max(0, tbState.bright.prHist - 2); updatePrHistBrightness(); saveSettingsToLocalStorage(); }, onInc: () => { tbState.bright.prHist = Math.min(100, tbState.bright.prHist + 2); updatePrHistBrightness(); saveSettingsToLocalStorage(); } }),
+            incdec('UNP HST', { cls: 'tb-green', getValue: () => tbState.bright.unpHist, formatValue: v => v, onDec: () => { tbState.bright.unpHist = Math.max(0, tbState.bright.unpHist - 2); updateUnpHistBrightness(); saveSettingsToLocalStorage(); }, onInc: () => { tbState.bright.unpHist = Math.min(100, tbState.bright.unpHist + 2); updateUnpHistBrightness(); saveSettingsToLocalStorage(); } }),
             incdec('LDB', {
                 cls: 'tb-green',
                 getValue: () => tbState.bright.ldb,
                 formatValue: v => v,
-                onDec: () => { tbState.bright.ldb = Math.max(0, tbState.bright.ldb - 1); updateLdbBrightness(); saveSettingsToLocalStorage(); },
-                onInc: () => { tbState.bright.ldb = Math.min(100, tbState.bright.ldb + 1); updateLdbBrightness(); saveSettingsToLocalStorage(); },
+                onDec: () => { tbState.bright.ldb = Math.max(0, tbState.bright.ldb - 2); updateLdbBrightness(); saveSettingsToLocalStorage(); },
+                onInc: () => { tbState.bright.ldb = Math.min(100, tbState.bright.ldb + 2); updateLdbBrightness(); saveSettingsToLocalStorage(); },
             }),
             nosim('SLDB'),
             nosim('WX'),
@@ -10607,24 +10845,24 @@ const TB_BRIGHT = {
                 cls: 'tb-green',
                 getValue: () => getRangeVal('rng-nx'),
                 formatValue: v => v,
-                onDec: () => setRangeVal('rng-nx', Math.max(0, getRangeVal('rng-nx') - 1)),
-                onInc: () => setRangeVal('rng-nx', Math.min(100, getRangeVal('rng-nx') + 1)),
+                onDec: () => setRangeVal('rng-nx', Math.max(0, getRangeVal('rng-nx') - 2)),
+                onInc: () => setRangeVal('rng-nx', Math.min(100, getRangeVal('rng-nx') + 2)),
             }),
         ],
         [
-            incdec('BCKLGHT', { cls: 'tb-green', getValue: () => tbState.bright.bcklght, formatValue: v => v, onDec: () => { scopeBcklght = Math.max(0, scopeBcklght - 1); tbState.bright.bcklght = scopeBcklght; updateScopeBackground(); saveSettingsToLocalStorage(); }, onInc: () => { scopeBcklght = Math.min(100, scopeBcklght + 1); tbState.bright.bcklght = scopeBcklght; updateScopeBackground(); saveSettingsToLocalStorage(); } }),
-            incdec('BUTTON', { cls: 'tb-green', getValue: () => tbState.bright.button, formatValue: v => v, onDec: () => { tbState.bright.button = Math.max(0, tbState.bright.button - 1); updateButtonBrightness(); saveSettingsToLocalStorage(); }, onInc: () => { tbState.bright.button = Math.min(100, tbState.bright.button + 1); updateButtonBrightness(); saveSettingsToLocalStorage(); } }),
-            incdec('BORDER', { cls: 'tb-green', getValue: () => tbState.bright.border, formatValue: v => v, onDec: () => { tbState.bright.border = Math.max(0, tbState.bright.border - 1); updateBorderBrightness(); saveSettingsToLocalStorage(); }, onInc: () => { tbState.bright.border = Math.min(100, tbState.bright.border + 1); updateBorderBrightness(); saveSettingsToLocalStorage(); } }),
-            incdec('TOOLBAR', { cls: 'tb-green', getValue: () => tbState.bright.toolbar, formatValue: v => v, onDec: () => { tbState.bright.toolbar = Math.max(0, tbState.bright.toolbar - 1); updateToolbarBackgroundBrightness(); saveSettingsToLocalStorage(); }, onInc: () => { tbState.bright.toolbar = Math.min(100, tbState.bright.toolbar + 1); updateToolbarBackgroundBrightness(); saveSettingsToLocalStorage(); } }),
-            incdec('TB BRDR', { cls: 'tb-green', getValue: () => tbState.bright.tbBrdr, formatValue: v => v, onDec: () => { tbState.bright.tbBrdr = Math.max(0, tbState.bright.tbBrdr - 1); updateToolbarBorderColor(); saveSettingsToLocalStorage(); }, onInc: () => { tbState.bright.tbBrdr = Math.min(100, tbState.bright.tbBrdr + 1); updateToolbarBorderColor(); saveSettingsToLocalStorage(); } }),
+            incdec('BCKLGHT', { cls: 'tb-green', getValue: () => tbState.bright.bcklght, formatValue: v => v, onDec: () => { scopeBcklght = Math.max(0, scopeBcklght - 2); tbState.bright.bcklght = scopeBcklght; updateScopeBackground(); saveSettingsToLocalStorage(); }, onInc: () => { scopeBcklght = Math.min(100, scopeBcklght + 2); tbState.bright.bcklght = scopeBcklght; updateScopeBackground(); saveSettingsToLocalStorage(); } }),
+            incdec('BUTTON', { cls: 'tb-green', getValue: () => tbState.bright.button, formatValue: v => v, onDec: () => { tbState.bright.button = Math.max(0, tbState.bright.button - 2); updateButtonBrightness(); saveSettingsToLocalStorage(); }, onInc: () => { tbState.bright.button = Math.min(100, tbState.bright.button + 2); updateButtonBrightness(); saveSettingsToLocalStorage(); } }),
+            incdec('BORDER', { cls: 'tb-green', getValue: () => tbState.bright.border, formatValue: v => v, onDec: () => { tbState.bright.border = Math.max(0, tbState.bright.border - 2); updateBorderBrightness(); saveSettingsToLocalStorage(); }, onInc: () => { tbState.bright.border = Math.min(100, tbState.bright.border + 2); updateBorderBrightness(); saveSettingsToLocalStorage(); } }),
+            incdec('TOOLBAR', { cls: 'tb-green', getValue: () => tbState.bright.toolbar, formatValue: v => v, onDec: () => { tbState.bright.toolbar = Math.max(0, tbState.bright.toolbar - 2); updateToolbarBackgroundBrightness(); saveSettingsToLocalStorage(); }, onInc: () => { tbState.bright.toolbar = Math.min(100, tbState.bright.toolbar + 2); updateToolbarBackgroundBrightness(); saveSettingsToLocalStorage(); } }),
+            incdec('TB BRDR', { cls: 'tb-green', getValue: () => tbState.bright.tbBrdr, formatValue: v => v, onDec: () => { tbState.bright.tbBrdr = Math.max(0, tbState.bright.tbBrdr - 2); updateToolbarBorderColor(); saveSettingsToLocalStorage(); }, onInc: () => { tbState.bright.tbBrdr = Math.min(100, tbState.bright.tbBrdr + 2); updateToolbarBorderColor(); saveSettingsToLocalStorage(); } }),
             nosim('AB BRDR'),
-            incdec('FDB', { cls: 'tb-green', getValue: () => tbState.bright.fdb, formatValue: v => v, onDec: () => { tbState.bright.fdb = Math.max(0, tbState.bright.fdb - 1); updateFdbBrightness(); saveSettingsToLocalStorage(); }, onInc: () => { tbState.bright.fdb = Math.min(100, tbState.bright.fdb + 1); updateFdbBrightness(); saveSettingsToLocalStorage(); } }),
+            incdec('FDB', { cls: 'tb-green', getValue: () => tbState.bright.fdb, formatValue: v => v, onDec: () => { tbState.bright.fdb = Math.max(0, tbState.bright.fdb - 2); updateFdbBrightness(); saveSettingsToLocalStorage(); }, onInc: () => { tbState.bright.fdb = Math.min(100, tbState.bright.fdb + 2); updateFdbBrightness(); saveSettingsToLocalStorage(); } }),
             nosim('PORTAL'),
             nosim('SATCOMM'),
-            incdec('ON-FREQ', { cls: 'tb-green', getValue: () => tbState.bright.onFreq, formatValue: v => v, onDec: () => { tbState.bright.onFreq = Math.max(0, tbState.bright.onFreq - 1); updateOnFreqBrightness(); saveSettingsToLocalStorage(); }, onInc: () => { tbState.bright.onFreq = Math.min(100, tbState.bright.onFreq + 1); updateOnFreqBrightness(); saveSettingsToLocalStorage(); } }),
-            nosim('LINE 4'),
-            nosim('DWELL'),
-            incdec('FENCE', { cls: 'tb-green', getValue: () => tbState.bright.fence, formatValue: v => v, onDec: () => { tbState.bright.fence = Math.max(0, tbState.bright.fence - 10); invalidateAllMarkers(); saveSettingsToLocalStorage(); }, onInc: () => { tbState.bright.fence = Math.min(100, tbState.bright.fence + 10); invalidateAllMarkers(); saveSettingsToLocalStorage(); } }),
+            incdec('ON-FREQ', { cls: 'tb-green', getValue: () => tbState.bright.onFreq, formatValue: v => v, onDec: () => { tbState.bright.onFreq = Math.max(0, tbState.bright.onFreq - 2); updateOnFreqBrightness(); saveSettingsToLocalStorage(); }, onInc: () => { tbState.bright.onFreq = Math.min(100, tbState.bright.onFreq + 2); updateOnFreqBrightness(); saveSettingsToLocalStorage(); } }),
+            incdec('LINE 4', { cls: 'tb-green', getValue: () => tbState.bright.line4b, formatValue: v => v, onDec: () => { tbState.bright.line4b = Math.max(0, tbState.bright.line4b - 2); updateLine4Brightness(); saveSettingsToLocalStorage(); }, onInc: () => { tbState.bright.line4b = Math.min(100, tbState.bright.line4b + 2); updateLine4Brightness(); saveSettingsToLocalStorage(); } }),
+            incdec('DWELL', { cls: 'tb-green', getValue: () => tbState.bright.dwell, formatValue: v => v, onDec: () => { tbState.bright.dwell = Math.max(0, tbState.bright.dwell - 2); updateDwellBrightness(); saveSettingsToLocalStorage(); }, onInc: () => { tbState.bright.dwell = Math.min(100, tbState.bright.dwell + 2); updateDwellBrightness(); saveSettingsToLocalStorage(); } }),
+            incdec('FENCE', { cls: 'tb-green', getValue: () => tbState.bright.fence, formatValue: v => v, onDec: () => { tbState.bright.fence = Math.max(0, tbState.bright.fence - 2); invalidateAllMarkers(); saveSettingsToLocalStorage(); }, onInc: () => { tbState.bright.fence = Math.min(100, tbState.bright.fence + 2); invalidateAllMarkers(); saveSettingsToLocalStorage(); } }),
             nosim('DBFEL'),
             nosim('OUTAGE'),
         ],
@@ -10635,62 +10873,63 @@ const TB_MAP_BRIGHT = {
     id: 'map-bright',
     parentMenu: 'bright',
     rows: [
+        // Map brightness steps by 2, 0-100 (TI 6110.100 3.2).
         [
             incdec('UHI', {
                 cls: 'tb-green',
                 getValue: () => getRangeVal('rng-bnd-uhi'),
                 formatValue: v => v,
-                onDec: () => setRangeVal('rng-bnd-uhi', Math.max(0, getRangeVal('rng-bnd-uhi') - 10)),
-                onInc: () => setRangeVal('rng-bnd-uhi', Math.min(100, getRangeVal('rng-bnd-uhi') + 10)),
+                onDec: () => setRangeVal('rng-bnd-uhi', Math.max(0, getRangeVal('rng-bnd-uhi') - 2)),
+                onInc: () => setRangeVal('rng-bnd-uhi', Math.min(100, getRangeVal('rng-bnd-uhi') + 2)),
             }),
             incdec('HI', {
                 cls: 'tb-green',
                 getValue: () => getRangeVal('rng-bnd-hi'),
                 formatValue: v => v,
-                onDec: () => setRangeVal('rng-bnd-hi', Math.max(0, getRangeVal('rng-bnd-hi') - 10)),
-                onInc: () => setRangeVal('rng-bnd-hi', Math.min(100, getRangeVal('rng-bnd-hi') + 10)),
+                onDec: () => setRangeVal('rng-bnd-hi', Math.max(0, getRangeVal('rng-bnd-hi') - 2)),
+                onInc: () => setRangeVal('rng-bnd-hi', Math.min(100, getRangeVal('rng-bnd-hi') + 2)),
             }),
             incdec('LO', {
                 cls: 'tb-green',
                 getValue: () => getRangeVal('rng-bnd-lo'),
                 formatValue: v => v,
-                onDec: () => setRangeVal('rng-bnd-lo', Math.max(0, getRangeVal('rng-bnd-lo') - 10)),
-                onInc: () => setRangeVal('rng-bnd-lo', Math.min(100, getRangeVal('rng-bnd-lo') + 10)),
+                onDec: () => setRangeVal('rng-bnd-lo', Math.max(0, getRangeVal('rng-bnd-lo') - 2)),
+                onInc: () => setRangeVal('rng-bnd-lo', Math.min(100, getRangeVal('rng-bnd-lo') + 2)),
             }),
             incdec('APP', {
                 cls: 'tb-green',
                 getValue: () => getRangeVal('rng-bnd-app'),
                 formatValue: v => v,
-                onDec: () => setRangeVal('rng-bnd-app', Math.max(0, getRangeVal('rng-bnd-app') - 10)),
-                onInc: () => setRangeVal('rng-bnd-app', Math.min(100, getRangeVal('rng-bnd-app') + 10)),
+                onDec: () => setRangeVal('rng-bnd-app', Math.max(0, getRangeVal('rng-bnd-app') - 2)),
+                onInc: () => setRangeVal('rng-bnd-app', Math.min(100, getRangeVal('rng-bnd-app') + 2)),
             }),
             incdec('HI AWY', {
                 cls: 'tb-green',
                 getValue: () => getRangeVal('rng-jroutes'),
                 formatValue: v => v,
-                onDec: () => setRangeVal('rng-jroutes', Math.max(0, getRangeVal('rng-jroutes') - 10)),
-                onInc: () => setRangeVal('rng-jroutes', Math.min(100, getRangeVal('rng-jroutes') + 10)),
+                onDec: () => setRangeVal('rng-jroutes', Math.max(0, getRangeVal('rng-jroutes') - 2)),
+                onInc: () => setRangeVal('rng-jroutes', Math.min(100, getRangeVal('rng-jroutes') + 2)),
             }),
             incdec('LO AWY', {
                 cls: 'tb-green',
                 getValue: () => getRangeVal('rng-vroutes'),
                 formatValue: v => v,
-                onDec: () => setRangeVal('rng-vroutes', Math.max(0, getRangeVal('rng-vroutes') - 10)),
-                onInc: () => setRangeVal('rng-vroutes', Math.min(100, getRangeVal('rng-vroutes') + 10)),
+                onDec: () => setRangeVal('rng-vroutes', Math.max(0, getRangeVal('rng-vroutes') - 2)),
+                onInc: () => setRangeVal('rng-vroutes', Math.min(100, getRangeVal('rng-vroutes') + 2)),
             }),
             incdec('VORS', {
                 cls: 'tb-green',
                 getValue: () => getRangeVal('rng-vors'),
                 formatValue: v => v,
-                onDec: () => setRangeVal('rng-vors', Math.max(0, getRangeVal('rng-vors') - 10)),
-                onInc: () => setRangeVal('rng-vors', Math.min(100, getRangeVal('rng-vors') + 10)),
+                onDec: () => setRangeVal('rng-vors', Math.max(0, getRangeVal('rng-vors') - 2)),
+                onInc: () => setRangeVal('rng-vors', Math.min(100, getRangeVal('rng-vors') + 2)),
             }),
             incdec('APTS', {
                 cls: 'tb-green',
                 getValue: () => getRangeVal('rng-airports'),
                 formatValue: v => v,
-                onDec: () => setRangeVal('rng-airports', Math.max(0, getRangeVal('rng-airports') - 10)),
-                onInc: () => setRangeVal('rng-airports', Math.min(100, getRangeVal('rng-airports') + 10)),
+                onDec: () => setRangeVal('rng-airports', Math.max(0, getRangeVal('rng-airports') - 2)),
+                onInc: () => setRangeVal('rng-airports', Math.min(100, getRangeVal('rng-airports') + 2)),
             }),
             incdec('ARTCC\nBND', {
                 cls: 'tb-green',
@@ -10698,13 +10937,13 @@ const TB_MAP_BRIGHT = {
                 formatValue: v => v,
                 onDec: () => {
                     if (artccBoundShow) {
-                        setArtccBoundBrightness(Math.max(0, artccBoundBrightness - 10));
+                        setArtccBoundBrightness(Math.max(0, artccBoundBrightness - 2));
                         setRangeVal('rng-artcc-bnd', artccBoundBrightness);
                     }
                 },
                 onInc: () => {
                     if (artccBoundShow) {
-                        setArtccBoundBrightness(Math.min(100, artccBoundBrightness + 10));
+                        setArtccBoundBrightness(Math.min(100, artccBoundBrightness + 2));
                         setRangeVal('rng-artcc-bnd', artccBoundBrightness);
                     }
                 },
@@ -10715,13 +10954,13 @@ const TB_MAP_BRIGHT = {
                 formatValue: v => v,
                 onDec: () => {
                     if (stateBoundShow) {
-                        setStateBoundBrightness(Math.max(0, stateBoundBrightness - 10));
+                        setStateBoundBrightness(Math.max(0, stateBoundBrightness - 2));
                         setRangeVal('rng-state-bnd', stateBoundBrightness);
                     }
                 },
                 onInc: () => {
                     if (stateBoundShow) {
-                        setStateBoundBrightness(Math.min(100, stateBoundBrightness + 10));
+                        setStateBoundBrightness(Math.min(100, stateBoundBrightness + 2));
                         setRangeVal('rng-state-bnd', stateBoundBrightness);
                     }
                 },
@@ -10732,14 +10971,17 @@ const TB_MAP_BRIGHT = {
 
 const TB_FONT = {
     id: 'font',
+    // TI 6110.100 4.17, Fig 4-31 and the CRC Font Toolbar image: LINE 4 / FDB / TOOLBAR over
+    // LDB / RDB / OUTAGE. Left-click decreases, middle-click increases. Sizes are pixels, except
+    // LINE 4, which is relative to the FDB size as in CRC ("=" for the same size).
     rows: [
         [
             incdec('LINE 4', {
                 cls: 'tb-green',
-                getValue: () => 10,
-                formatValue: v => v,
-                onDec: () => {},
-                onInc: () => {},
+                getValue: () => line4FontOff,
+                formatValue: v => EramTb.line4Label(v),
+                onDec: () => { line4FontOff = Math.max(EramTb.LINE4_MIN, line4FontOff - 1); updateFontSize(); saveSettingsToLocalStorage(); },
+                onInc: () => { line4FontOff = Math.min(EramTb.LINE4_MAX, line4FontOff + 1); updateFontSize(); saveSettingsToLocalStorage(); },
             }),
             incdec('FDB', {
                 cls: 'tb-green',
@@ -10758,32 +11000,318 @@ const TB_FONT = {
             }),
             incdec('TOOLBAR', {
                 cls: 'tb-green',
-                getValue: () => 10,
+                getValue: () => toolbarFontPx,
                 formatValue: v => v,
-                onDec: () => {},
-                onInc: () => {},
+                onDec: () => { toolbarFontPx = Math.max(8, toolbarFontPx - 1); updateFontSize(); saveSettingsToLocalStorage(); },
+                onInc: () => { toolbarFontPx = Math.min(14, toolbarFontPx + 1); updateFontSize(); saveSettingsToLocalStorage(); },
             }),
+        ],
+        [
             incdec('LDB', {
                 cls: 'tb-green',
-                getValue: () => 10,
+                getValue: () => ldbFontSize || fontSize,
                 formatValue: v => v,
-                onDec: () => {},
-                onInc: () => {},
+                onDec: () => { ldbFontSize = Math.max(8, (ldbFontSize || fontSize) - 1); updateFontSize(); invalidateAllMarkers(); saveSettingsToLocalStorage(); },
+                onInc: () => { ldbFontSize = Math.min(24, (ldbFontSize || fontSize) + 1); updateFontSize(); invalidateAllMarkers(); saveSettingsToLocalStorage(); },
             }),
             incdec('RDB', {
                 cls: 'tb-green',
-                getValue: () => 10,
+                getValue: () => rdbFontSize || fontSize,
                 formatValue: v => v,
-                onDec: () => {},
-                onInc: () => {},
+                onDec: () => { rdbFontSize = Math.max(8, (rdbFontSize || fontSize) - 1); updateFontSize(); saveSettingsToLocalStorage(); },
+                onInc: () => { rdbFontSize = Math.min(24, (rdbFontSize || fontSize) + 1); updateFontSize(); saveSettingsToLocalStorage(); },
             }),
-            incdec('OUTAGE', {
+            // The outage list is not built (no ERAM outage data on any feed).
+            nosim('OUTAGE'),
+        ],
+    ],
+};
+
+// ── Range View (TI 6110.100 3.1, Fig 3-1) ──
+// RANGE -/+ steps 25 NM (left-click less, middle-click more); RETURN goes back to the previous
+// range; a preset value is applied by a middle-click and changed by a left-click and typing (not
+// while it is the range in use); the reading above the slider takes a typed range on a left-click.
+// The slider: left/middle-click it to drag by 1 NM, middle-click to keep or left-click to cancel;
+// a click beside it steps 10 NM.
+function tbInlineInput(host, initial, onEnter, width) {
+    const inp = document.createElement('input');
+    inp.className = 'tbw-input';
+    inp.value = initial;
+    inp.style.width = width || '5ch';
+    inp.spellcheck = false;
+    inp.autocomplete = 'off';
+    host.textContent = '';
+    host.appendChild(inp);
+    let finished = false;
+    const done = () => {
+        if (finished) return;
+        finished = true;
+        if (inp.isConnected) inp.remove();
+        refreshAllButtons();
+    };
+    inp.addEventListener('keydown', e => {
+        e.stopPropagation();
+        if (e.key === 'Escape') { done(); return; }
+        if (e.key === 'Enter') { const v = inp.value.trim().toUpperCase(); done(); onEnter(v); }
+    });
+    inp.addEventListener('blur', () => setTimeout(done, 0));
+    inp.addEventListener('mousedown', e => e.stopPropagation());
+    inp.focus(); inp.select();
+    setTimeout(() => { if (document.activeElement !== inp && inp.isConnected) { inp.focus(); inp.select(); } }, 0);
+}
+const _rangePresets = (() => {
+    try {
+        const v = JSON.parse(localStorage.getItem('eram-range') || 'null');
+        if (Array.isArray(v) && v.length === EramTb.RANGE_PRESETS.length && v.every(n => EramTb.parseRange(String(n)) != null)) return v;
+    } catch { /* default */ }
+    return EramTb.RANGE_PRESETS.slice();
+})();
+function rangePresetWidget(i) {
+    return {
+        label: 'PRESET', type: 'widget', cls: 'tbw-preset',
+        build(el) {
+            el.innerHTML = '<div class="tbw-cell"></div>';
+            el.addEventListener('mousedown', e => {
+                if (e.target.closest('input')) return;
+                e.preventDefault(); e.stopPropagation();
+                const inUse = Math.round(getRangeNm()) === _rangePresets[i];
+                if (e.button === 1) { setRangeNm(_rangePresets[i]); refreshAllButtons(); }
+                else if (e.button === 0 && !inUse) {
+                    tbInlineInput(el.firstChild, String(_rangePresets[i]), v => {
+                        const n = EramTb.parseRange(v);
+                        if (n == null) return;
+                        _rangePresets[i] = n;
+                        try { localStorage.setItem('eram-range', JSON.stringify(_rangePresets)); } catch { /* blocked */ }
+                    });
+                }
+            });
+            this.refresh(el);
+        },
+        refresh(el) {
+            const cell = el.firstChild;
+            if (!cell || cell.querySelector('input')) return;
+            cell.textContent = String(_rangePresets[i]);
+            el.classList.toggle('tbw-grayed', Math.round(getRangeNm()) === _rangePresets[i]);
+        },
+    };
+}
+// Slider position is drawn on a log scale so 50-400 NM is not crushed at one end (ours).
+const _rangeFrac = nm => Math.log(nm / EramTb.RANGE_MIN) / Math.log(EramTb.RANGE_MAX / EramTb.RANGE_MIN);
+const RANGE_SLIDER = {
+    label: 'SLIDER', type: 'widget', cls: 'tbw-slider',
+    build(el) {
+        el.innerHTML = '<div class="tbw-range-read"></div><div class="tbw-track"><div class="tbw-thumb"></div></div>';
+        const read = el.querySelector('.tbw-range-read');
+        const track = el.querySelector('.tbw-track');
+        const thumb = el.querySelector('.tbw-thumb');
+        let drag = null;   // { x0, v0, v }
+        const show = v => {
+            read.textContent = String(v);
+            thumb.style.left = `calc(${(_rangeFrac(v) * 100).toFixed(2)}% - 4px)`;
+        };
+        const endDrag = keep => {
+            document.removeEventListener('mousemove', onMove, true);
+            document.removeEventListener('mousedown', onEnd, true);
+            el.classList.remove('tbw-dragging');
+            const v = drag && drag.v;
+            drag = null;
+            if (keep && v != null) setRangeNm(v);
+            refreshAllButtons();
+        };
+        const onMove = e => {
+            if (!drag) return;
+            drag.v = EramTb.clampRange(drag.v0 + (e.clientX - drag.x0));
+            show(drag.v);
+        };
+        const onEnd = e => {
+            if (!drag || (e.button !== 0 && e.button !== 1)) return;
+            e.preventDefault(); e.stopPropagation();
+            endDrag(e.button === 1);
+        };
+        read.addEventListener('mousedown', e => {
+            if (e.button !== 0 || e.target.closest('input')) return;
+            e.preventDefault(); e.stopPropagation();
+            tbInlineInput(read, String(Math.round(getRangeNm())), v => { const n = EramTb.parseRange(v); if (n != null) setRangeNm(n); });
+        });
+        track.addEventListener('mousedown', e => {
+            if (drag || (e.button !== 0 && e.button !== 1)) return;
+            e.preventDefault(); e.stopPropagation();
+            const cur = Math.round(getRangeNm());
+            if (e.target === thumb) {
+                drag = { x0: e.clientX, v0: cur, v: cur };
+                el.classList.add('tbw-dragging');
+                setTimeout(() => {
+                    document.addEventListener('mousemove', onMove, true);
+                    document.addEventListener('mousedown', onEnd, true);
+                }, 0);
+                return;
+            }
+            const tr = thumb.getBoundingClientRect();
+            setRangeNm(cur + (e.clientX < tr.left ? -1 : 1) * EramTb.RANGE_SLIDER_STEP);
+            refreshAllButtons();
+        });
+        this._show = show;
+        this._busy = () => !!drag;
+        show(Math.round(getRangeNm()));
+    },
+    refresh(el) {
+        if (this._busy && this._busy()) return;
+        if (el.querySelector('.tbw-range-read input')) return;
+        if (this._show) this._show(Math.round(getRangeNm()));
+    },
+};
+const TB_RANGE = {
+    id: 'range',
+    rows: [
+        [
+            incdec('RANGE\n-/+', {
+                cls: 'tb-dark',
+                getValue: () => Math.round(getRangeNm()),
+                formatValue: v => String(v),
+                onDec: () => setRangeNm(Math.round(getRangeNm()) - EramTb.RANGE_STEP),
+                onInc: () => setRangeNm(Math.round(getRangeNm()) + EramTb.RANGE_STEP),
+            }),
+            cmd('RETURN', {
+                cls: 'tb-dark',
+                onCmd: () => {
+                    if (rangePrevNm == null) return;
+                    const back = rangePrevNm;
+                    rangePrevNm = Math.round(getRangeNm());
+                    setRangeNm(back, false);
+                    refreshAllButtons();
+                },
+            }),
+            ...EramTb.RANGE_PRESETS.map((_, i) => rangePresetWidget(i)),
+        ],
+        [RANGE_SLIDER],
+    ],
+};
+
+// ── Altitude Limits Filter Menu (CRC ERAM docs; TI 6110.100 App. A lists the Targets and LDBs
+// input boxes) ──
+// One ALTITUDE LIMITS box while the two limits match; a click splits it into TARGETS and LDB.
+// A click on a box clears it for typing dddBddd; Enter sets it, Esc keeps the old value.
+let _altLimSplit = false;
+const ALT_LIM_BOXES = {
+    label: 'ALT LIM BOXES', type: 'widget', cls: 'tbw-altlim',
+    build(el) {
+        el.addEventListener('mousedown', e => {
+            if (e.button !== 0 && e.button !== 1) return;
+            if (e.target.closest('input')) return;
+            e.preventDefault(); e.stopPropagation();
+            const box = e.target.closest('.tbw-box');
+            if (!box) return;
+            if (box.dataset.which === 'both') { _altLimSplit = true; this.refresh(el); return; }
+            const val = box.querySelector('.tbw-val');
+            tbInlineInput(val, '', v => {
+                const lim = EramTb.parseLimit(v);
+                if (!lim) return;
+                setAltLimits(box.dataset.which, lim.lo, lim.hi);
+            }, '7ch');
+        });
+        this.refresh(el);
+    },
+    refresh(el) {
+        if (el.querySelector('input')) return;
+        const tgt = EramTb.fmtLimit(altFilterLow, altFilterHigh);
+        const ldb = EramTb.fmtLimit(ldbLimLow, ldbLimHigh);
+        const split = _altLimSplit || tgt !== ldb;
+        el.classList.toggle('tbw-split', split);
+        el.innerHTML = split
+            ? `<div class="tbw-box" data-which="tgt"><div class="tbw-lbl">TARGETS</div><div class="tbw-val">${tgt}</div></div>`
+              + `<div class="tbw-box" data-which="ldb"><div class="tbw-lbl">LDB</div><div class="tbw-val">${ldb}</div></div>`
+            : `<div class="tbw-box" data-which="both"><div class="tbw-lbl">ALTITUDE LIMITS</div><div class="tbw-val">${tgt}</div></div>`;
+    },
+};
+const TB_ALTLIM = { id: 'alt-lim', rows: [[ALT_LIM_BOXES]] };
+
+// ── Draw menu (TI 6110.100 5.2, Table 5-1; 5.3; 5.5) ──
+function drawModeBtn(label, mode) {
+    return toggle(label, {
+        cls: 'tb-toggle-gray',
+        isOn: () => !!window.EramDraw && EramDraw.mode() === mode,
+        onToggle: () => window.EramDraw && EramDraw.setMode(mode),
+    });
+}
+const CIRCLE_LOC = {
+    label: 'CIRCLE LOC', type: 'widget', cls: 'tbw-circleloc',
+    build(el) {
+        el.innerHTML = '<div class="tbw-lbl">CIRCLE LOC</div><div class="tbw-val"></div>';
+        el.addEventListener('mousedown', e => {
+            if ((e.button !== 0 && e.button !== 1) || e.target.closest('input')) return;
+            e.preventDefault(); e.stopPropagation();
+            const val = el.querySelector('.tbw-val');
+            tbInlineInput(val, '', async v => {
+                if (!v) return;
+                const loc = await resolveCircleLocation(v);
+                val.dataset.err = loc ? '' : (loc === null ? 'NOT FOUND' : 'INVALID');
+                if (loc) EramDraw.circleAt(loc.lat, loc.lon);
+                this.refresh(el);
+            }, '12ch');
+        });
+    },
+    refresh(el) {
+        const val = el.querySelector('.tbw-val');
+        if (!val || val.querySelector('input')) return;
+        val.textContent = val.dataset.err || '';
+    },
+};
+const TB_DRAW = {
+    id: 'draw',
+    rows: [
+        [
+            drawModeBtn('\u25AD', 'rect'),
+            drawModeBtn('\u25CB', 'circle'),
+            incdec('O SIZE', {
                 cls: 'tb-green',
-                getValue: () => 10,
-                formatValue: v => v,
-                onDec: () => {},
-                onInc: () => {},
+                getValue: () => window.EramDraw ? EramDraw.circleNm() : 5,
+                formatValue: v => (window.EramDraw && EramDraw.anchor() === 'disp') ? 'X' : String(v),
+                onDec: () => { if (EramDraw.anchor() === 'map') EramDraw.circleStep(-1); },
+                onInc: () => { if (EramDraw.anchor() === 'map') EramDraw.circleStep(1); },
             }),
+            drawModeBtn('\u2571', 'line'),
+            drawModeBtn('A', 'text'),
+            incdec('COLOR', {
+                cls: 'tb-green',
+                getValue: () => window.EramDraw ? EramDraw.bright() : 60,
+                formatValue: v => String(v),
+                onDec: () => EramDraw.brightStep(-2),
+                onInc: () => EramDraw.brightStep(2),
+            }),
+        ],
+        [
+            cmd('\u25A0', {
+                cls: 'tb-dark',
+                labelFn: () => '\u25A0',
+                styleFn: (b) => { const l = b.querySelector('.tb-label'); if (l && window.EramDraw) l.style.setProperty('color', EramDraw.colorHex(), 'important'); },
+                onCmd: (key, mid) => { EramDraw.cycleColor(mid ? -1 : 1); refreshAllButtons(); },
+            }),
+            cmd('FONT', {
+                cls: 'tb-dark',
+                getValue: () => EramTb.FONT_DEFAULT,
+                formatValue: v => String(v),
+                onCmd: () => { EramDraw.fontDefault(); refreshAllButtons(); },
+            }),
+            incdec('A FONT', {
+                cls: 'tb-green',
+                getValue: () => window.EramDraw ? EramDraw.font() : 2,
+                formatValue: v => String(v),
+                onDec: () => EramDraw.fontStep(-1),
+                onInc: () => EramDraw.fontStep(1),
+            }),
+            cmd('DISP/MAP', {
+                cls: 'tb-dark',
+                getValue: () => window.EramDraw ? EramDraw.anchor() : 'map',
+                formatValue: v => v === 'map' ? 'M' : 'D',
+                onCmd: () => { EramDraw.toggleAnchor(); refreshAllButtons(); },
+            }),
+            drawModeBtn('DEL', 'del'),
+            toggle('DEL ALL', {
+                cls: 'tb-toggle-gray',
+                isOn: () => !!window.EramDraw && EramDraw.delAllArmed(),
+                onToggle: () => EramDraw.delAll(),
+            }),
+            CIRCLE_LOC,
         ],
     ],
 };
@@ -10795,8 +11323,8 @@ const TB_DB_FIELDS = {
         [
             toggle('NON-\nRVSM', {
                 cls: 'tb-toggle-gray',
-                isOn: () => true,
-                onToggle: () => {},
+                isOn: () => nonRvsmShow,
+                onToggle: (on) => { nonRvsmShow = on; invalidateAllMarkers(); saveSettingsToLocalStorage(); },
             }),
             toggle('VRI', {
                 cls: 'tb-toggle-gray',
@@ -10834,16 +11362,14 @@ const TB_DB_FIELDS = {
             }),
             incdec('FDB LDR', {
                 cls: 'tb-green',
-                getValue: () => 1,
+                getValue: () => fdbLdrDefault,
                 formatValue: v => v,
-                onDec: () => {},
-                onInc: () => {},
+                // TI 6110.100 4.14: left-click shortens, middle-click lengthens, range 0-3
+                onDec: () => { if (fdbLdrDefault > 0) { fdbLdrDefault--; invalidateAllMarkers(); saveSettingsToLocalStorage(); } },
+                onInc: () => { if (fdbLdrDefault < 3) { fdbLdrDefault++; invalidateAllMarkers(); saveSettingsToLocalStorage(); } },
             }),
-            toggle('BCAST\nFLID', {
-                cls: 'tb-toggle-gray',
-                isOn: () => false,
-                onToggle: () => {},
-            }),
+            // Broadcast (ADS-B) FLID shows in unpaired E-LDBs (CRC); SFDPS carries no unpaired targets.
+            nosim('BCAST\nFLID'),
             toggle('PORTAL\nFENCE', {
                 cls: 'tb-toggle-gray',
                 isOn: () => showPortalFence,
@@ -10855,28 +11381,17 @@ const TB_DB_FIELDS = {
             }),
         ],
         [
-            incdec('NON-\nADS-B', {
-                cls: 'tb-green',
-                getValue: () => 1,
-                formatValue: v => v,
-                onDec: () => {},
-                onInc: () => {},
-            }),
+            // Not described in TI 6110.100; CRC: not simulated.
+            nosim('NON-\nADS-B'),
             toggle('NONADSB', {
                 cls: 'tb-toggle-gray',
-                isOn: () => false,
-                onToggle: () => {},
+                isOn: () => nonAdsbShow,
+                onToggle: (on) => { nonAdsbShow = on; invalidateAllMarkers(); saveSettingsToLocalStorage(); },
             }),
-            toggle('SAT\nCOMM', {
-                cls: 'tb-toggle-gray',
-                isOn: () => false,
-                onToggle: () => {},
-            }),
-            toggle('TFM\nREROUTE', {
-                cls: 'tb-toggle-gray',
-                isOn: () => false,
-                onToggle: () => {},
-            }),
+            // SatComm indicator (CRC): SFDPS gives no SatComm capability we can trust.
+            nosim('SAT\nCOMM'),
+            // Not described in TI 6110.100; CRC: not simulated.
+            nosim('TFM\nREROUTE'),
             toggle('CRR\nRDB', {
                 cls: 'tb-toggle-gray',
                 isOn: () => crrRdbEnabled,
@@ -10907,14 +11422,13 @@ const TB_DB_FIELDS = {
                     saveSettingsToLocalStorage();
                 },
             }),
+            // TI 6110.100 4.9 note: VRI, CODE, SPEED and DELAY FORMAT are held down for display.
             toggle('DELAY\nFORMAT', {
                 cls: 'tb-toggle-gray',
-                isOn: () => delayFormatMinutes,
-                onToggle: (on) => {
-                    delayFormatMinutes = on;
-                    invalidateAllMarkers();
-                    saveSettingsToLocalStorage();
-                },
+                isOn: () => false,
+                onToggle: () => {},
+                isMomentary: true,
+                onHold: (down) => { delayFormatMinutes = down; invalidateAllMarkers(); },
             }),
         ],
     ],
@@ -10926,46 +11440,32 @@ const TB_RADAR_FILTER = {
         [
             toggle('ALL\nLDBS', {
                 cls: 'tb-toggle-gray',
-                isOn: () => false,
-                onToggle: () => {},
+                isOn: () => rfAllLdbs,
+                onToggle: (on) => { rfAllLdbs = on; invalidateAllMarkers(); saveSettingsToLocalStorage(); },
             }),
             toggle('PR LDB', {
                 cls: 'tb-toggle-gray',
-                isOn: () => false,
-                onToggle: () => {},
+                isOn: () => rfPrLdb,
+                onToggle: (on) => { rfPrLdb = on; invalidateAllMarkers(); saveSettingsToLocalStorage(); },
             }),
             toggle('UNP\nLDB', {
                 cls: 'tb-toggle-gray',
-                isOn: () => false,
-                onToggle: () => {},
+                isOn: () => rfUnpLdb,
+                onToggle: (on) => { rfUnpLdb = on; invalidateAllMarkers(); saveSettingsToLocalStorage(); },
             }),
-            toggle('ALL\nPRIM', {
-                cls: 'tb-toggle-gray',
-                isOn: () => false,
-                onToggle: () => {},
-            }),
+            // No primary-only returns in SFDPS (correlation happens inside ERAM).
+            nosim('ALL\nPRIM'),
             toggle('NON\nMODE C', {
                 cls: 'tb-toggle-gray',
-                isOn: () => false,
-                onToggle: () => {},
+                isOn: () => rfNonModeC,
+                onToggle: (on) => { rfNonModeC = on; invalidateAllMarkers(); saveSettingsToLocalStorage(); },
             }),
         ],
         [
-            toggle('SELECT\nBEACON', {
-                cls: 'tb-toggle-gray',
-                isOn: () => false,
-                onToggle: () => {},
-            }),
-            toggle('PERM\nECHO', {
-                cls: 'tb-toggle-gray',
-                isOn: () => false,
-                onToggle: () => {},
-            }),
-            toggle('STROBE\nLINES', {
-                cls: 'tb-toggle-gray',
-                isOn: () => false,
-                onToggle: () => {},
-            }),
+            // No Beacon Code List, permanent echoes or strobes on SWIM.
+            nosim('SELECT\nBEACON'),
+            nosim('PERM\nECHO'),
+            nosim('STROBE\nLINES'),
             incdec('HISTORY', {
                 cls: 'tb-green',
                 getValue: () => parseInt(getSelectVal('sel-histcount')),
@@ -10976,7 +11476,7 @@ const TB_RADAR_FILTER = {
                 },
                 onInc: () => {
                     const cur = parseInt(getSelectVal('sel-histcount'));
-                    if (cur < 10) setSelectVal('sel-histcount', cur + 1);
+                    if (cur < 5) setSelectVal('sel-histcount', cur + 1);   // range 0-5 (TI 6110.100 4.19)
                 },
             }),
         ],
@@ -10996,6 +11496,9 @@ const SUB_MENUS = {
     'font': TB_FONT,
     'db-fields': TB_DB_FIELDS,
     'radar-filter': TB_RADAR_FILTER,
+    'range': TB_RANGE,
+    'alt-lim': TB_ALTLIM,
+    'draw': TB_DRAW,
 };
 
 // ════════════════════════════════════════════════════════════════════════════
@@ -11111,7 +11614,11 @@ function createFloatingTearoff(btnKey, spec) {
                     } else if (spec.label === 'SPEED') {
                         speedButtonPressed = true;
                         invalidateAllMarkers();
+                    } else if (spec.label === 'VRI') {
+                        vriButtonPressed = true;
+                        invalidateAllMarkers();
                     }
+                    if (spec.onHold) spec.onHold(true);
                     return;
                 }
 
@@ -11262,7 +11769,11 @@ function createFloatingTearoff(btnKey, spec) {
                     } else if (spec.label === 'SPEED') {
                         speedButtonPressed = false;
                         invalidateAllMarkers();
+                    } else if (spec.label === 'VRI') {
+                        vriButtonPressed = false;
+                        invalidateAllMarkers();
                     }
+                    if (spec.onHold) spec.onHold(false);
                 }
 
                 // Stop incdec repeating
@@ -11285,7 +11796,11 @@ function createFloatingTearoff(btnKey, spec) {
                     } else if (spec.label === 'SPEED') {
                         speedButtonPressed = false;
                         invalidateAllMarkers();
+                    } else if (spec.label === 'VRI') {
+                        vriButtonPressed = false;
+                        invalidateAllMarkers();
                     }
+                    if (spec.onHold) spec.onHold(false);
                 }
 
                 // Stop incdec repeating
@@ -11483,6 +11998,18 @@ function createButton(spec, panelId, rowIdx, colIdx) {
     const key = btnKey(panelId, rowIdx, colIdx);
     el.dataset.tbKey = key;
 
+    // A widget is a menu cell that draws itself (Range slider, preset values, limit boxes).
+    if (spec.type === 'widget') {
+        el.classList.add('tb-widget', 'tb-dark');
+        if (spec.cls) el.classList.add(spec.cls);
+        tbElements.set(key, { el, spec, valDiv: null });
+        L.DomEvent.disableClickPropagation(el);
+        el.addEventListener('contextmenu', e => e.preventDefault());
+        el.addEventListener('mousedown', e => { if (e.button === 1) e.preventDefault(); });
+        spec.build(el);
+        return el;
+    }
+
     const isNosim = spec.type === 'nosim' || spec.nosim;
 
     if (isNosim) el.classList.add('tb-nosim');
@@ -11505,20 +12032,15 @@ function createButton(spec, panelId, rowIdx, colIdx) {
 
     // Value (for incdec)
     let valDiv = null;
-    if (spec.type === 'incdec' && spec.getValue) {
+    if ((spec.type === 'incdec' || spec.type === 'menu' || spec.type === 'toggle' || spec.type === 'cmd') && spec.getValue) {
         valDiv = document.createElement('div');
         valDiv.className = 'tb-value';
         valDiv.textContent = spec.formatValue(spec.getValue());
         content.appendChild(valDiv);
     }
 
-    // Menu indicator
-    if (spec.type === 'menu') {
-        const ind = document.createElement('div');
-        ind.className = 'tb-menu-ind';
-        ind.textContent = '\u25BC';
-        content.appendChild(ind);
-    }
+    // No menu indicator: a menu button carries no triangle on the real toolbar (TI 6110.100
+    // Table 2-3; CRC toolbar images). The only triangle is the momentary cut corner below.
 
     // Momentary toggle indicator triangle
     if (spec.type === 'toggle' && spec.isMomentary) {
@@ -11611,7 +12133,11 @@ function createButton(spec, panelId, rowIdx, colIdx) {
                 } else if (spec.label === 'SPEED') {
                     speedButtonPressed = true;
                     invalidateAllMarkers();
+                } else if (spec.label === 'VRI') {
+                    vriButtonPressed = true;
+                    invalidateAllMarkers();
                 }
+                if (spec.onHold) spec.onHold(true);
                 return;
             }
 
@@ -11709,7 +12235,11 @@ function createButton(spec, panelId, rowIdx, colIdx) {
                 } else if (spec.label === 'SPEED') {
                     speedButtonPressed = false;
                     invalidateAllMarkers();
+                } else if (spec.label === 'VRI') {
+                    vriButtonPressed = false;
+                    invalidateAllMarkers();
                 }
+                if (spec.onHold) spec.onHold(false);
             }
 
             // Stop incdec repeating
@@ -11732,7 +12262,11 @@ function createButton(spec, panelId, rowIdx, colIdx) {
                 } else if (spec.label === 'SPEED') {
                     speedButtonPressed = false;
                     invalidateAllMarkers();
+                } else if (spec.label === 'VRI') {
+                    vriButtonPressed = false;
+                    invalidateAllMarkers();
                 }
+                if (spec.onHold) spec.onHold(false);
             }
 
             // Stop incdec repeating
@@ -11781,6 +12315,9 @@ function refreshButton(key) {
     const entry = tbElements.get(key);
     if (!entry) return;
     const { el, spec, valDiv } = entry;
+    if (spec.type === 'widget') { if (spec.refresh && el.isConnected) spec.refresh(el); return; }
+    if (spec.labelFn) { const l = el.querySelector('.tb-label'); if (l) l.textContent = spec.labelFn(); }
+    if (spec.styleFn) spec.styleFn(el);
     const isNosim = spec.type === 'nosim' || spec.nosim;
 
     // Update value display (if valDiv exists and getValue is defined)
@@ -11854,20 +12391,8 @@ function refreshAllButtons() {
     for (const key of tbElements.keys()) {
         refreshButton(key);
     }
+    if (window.EramDraw) EramDraw.setMenuOpen(tbState.openMenu === 'draw');
     updateTearoffColors();
-}
-
-// Refresh ONLY the buttons whose spec.label matches the given string. Goes
-// through the full refreshButton(key) path (which also syncs floating
-// tearoff clones, momentary indicators, etc.) so a label-targeted refresh
-// is indistinguishable from a click-driven one — just without iterating
-// all ~100 buttons on every keystroke. The previous "manual valDiv set"
-// shortcut skipped the tearoff-clone sync (line 9667), which is why
-// PageUp/PageDown looked broken when VECTOR lived in a floating tearoff.
-function refreshButtonsByLabel(label) {
-    for (const [key, entry] of tbElements) {
-        if (entry.spec?.label === label) refreshButton(key);
-    }
 }
 
 function refreshAllSubMenus() {
@@ -12137,6 +12662,7 @@ const MENU_LABELS = {
     'check-lists': 'CHECK\nLISTS', 'cursor': 'CURSOR', 'geomap': 'MAP',
     'bright': 'BRIGHT', 'map-bright': 'MAP\nBRIGHT', 'font': 'FONT',
     'db-fields': 'DB\nFIELDS', 'radar-filter': 'RADAR\nFILTER',
+    'range': 'RANGE', 'alt-lim': 'ALT LIM', 'draw': 'DRAW',
 };
 
 // Build sub-menu items only (no parent button — the real one stays in the master panel).
@@ -12218,7 +12744,7 @@ function handleBtnAction(spec, key, isMiddle, anchorEl) {
         refreshButton(key);
         refreshAllButtons();
     } else if (spec.type === 'cmd') {
-        if (spec.onCmd) spec.onCmd();
+        if (spec.onCmd) spec.onCmd(key, isMiddle);
     }
 }
 
@@ -12266,16 +12792,20 @@ function buildToolbar() {
     const masterRow = document.createElement('div');
     masterRow.className = 'tb-master-row';
 
-    // Left gray bar with down arrow (toggles sidebar below toolbar)
+    // Left gray bar with the toolbar's Up/Down arrow (TI 6110.100 2.2.5, Fig 2-8): it moves the
+    // Master Toolbar between the top and bottom of the display. The manual's four containers
+    // (two top, two bottom) collapse to top and bottom here: the Master Toolbar is the only
+    // horizontal toolbar.
     const leftBar = document.createElement('div');
     leftBar.className = 'tb-side-bar';
     const arrowBtn = document.createElement('div');
     arrowBtn.className = 'tb-arrow-btn';
+    arrowBtn.title = 'Move the toolbar to the other edge of the display';
     arrowBtn.innerHTML = '<svg viewBox="0 0 10 18"><line x1="5" y1="2" x2="5" y2="14" stroke="#fff" stroke-width="1.5"/><polygon points="1,11 5,17 9,11" fill="#fff"/></svg>';
     arrowBtn.addEventListener('click', (e) => {
         e.stopPropagation();
-        const sidebar = document.getElementById('sidebar');
-        if (sidebar) sidebar.classList.toggle('collapsed');
+        setToolbarBottom(!window._tbBottom);
+        saveSettingsToLocalStorage();
     });
     arrowBtn.addEventListener('mousedown', (e) => {
         if (e.button === 1) { e.preventDefault(); e.stopPropagation(); }
@@ -12313,11 +12843,18 @@ function buildToolbar() {
     L.DomEvent.disableClickPropagation(masterContainer);
     L.DomEvent.disableScrollPropagation(masterContainer);
 
-    // Update RANGE display when map zooms
-    map.on('zoomend', () => {
+    // Update RANGE display when map zooms or the window resizes
+    map.on('zoomend resize', () => {
         refreshAllButtons();
     });
 }
+
+// Master Toolbar at the top or bottom of the display (the Up/Down arrow, 100 2.2.5).
+function setToolbarBottom(bottom) {
+    window._tbBottom = !!bottom;
+    document.body.classList.toggle('tb-bottom', window._tbBottom);
+}
+setToolbarBottom(window._tbBottom);
 
 function toggleMasterToolbar() {
     tbState.masterVisible = !tbState.masterVisible;
@@ -12345,6 +12882,12 @@ if (_tbInitParams.get('tb') !== '0') {
 
 // ── Initialize ──
 buildToolbar();
+if (window.EramDraw) {
+    EramDraw.init(map, {
+        changed: () => refreshAllButtons(),
+        reject: (why) => { mca.feedback = [{ type: 'err', text: 'REJECT - ' + why }]; mcaRender(); },
+    });
+}
 refreshAllButtons();  // Refresh button displays to show correct initial values
 updateTearoffColors();  // Initialize tearoff strip colors
 updateBorderBrightness();  // Initialize border brightness
@@ -12353,6 +12896,7 @@ updateTextBrightness();  // Initialize text brightness
 updateFdbBrightness();  // Initialize FDB brightness
 updateLdbBrightness();  // Initialize LDB brightness
 updateOnFreqBrightness();  // Initialize ON-FREQ brightness
+updateLine4Brightness();   // Initialize LINE 4 brightness (TI 6110.100 Table 4-7)
 updatePrTgtBrightness();  // Initialize PR TGT brightness
 updatePrHistBrightness();  // Initialize PR HIST brightness
 updateUnpTgtBrightness();  // Initialize UNP TGT brightness
@@ -12463,7 +13007,6 @@ function initReplayBar() {
         viewport: paddedBounds,
         onStart: () => {
             if (_ws) { _ws.onclose = null; _ws.close(); _ws = null; }
-            wsConnected = false;
             clearReplayState();
             replayActive = true;
             _nexradReplaySlot = null;

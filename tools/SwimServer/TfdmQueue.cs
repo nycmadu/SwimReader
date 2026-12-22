@@ -7,10 +7,12 @@ namespace SwimServer;
 /// The departure queue at one TFDM airport: who is taxiing to which runway and in what order,
 /// who is still at the gate, and how long taxi-out is actually taking.
 ///
-/// <para><b>The phase is derived from timestamps, not from TFDM's flight state.</b> The
-/// <c>tfdmAtcFlightState</c> value we parse comes out as a timestamp on the live feed, so it
-/// cannot say "taxiing". The movement-area entry and runway entry times can, and they are what
-/// TFDM itself stamps when the flight crosses each line.</para>
+/// <para><b>The phase comes from timestamps first, TFDM's flight state second.</b> The
+/// movement-area entry and runway entry times are what TFDM stamps when the flight crosses each
+/// line, so they decide when present. Otherwise the TFDM flight state (User Guide 5.1: At Stand,
+/// Ramp Taxi Out, AMA Taxi Out, In Departure Queue, LUAW, ...) does. The state is the
+/// <c>@value</c> attribute of <c>tfdmFlightState</c>; the element text is its report time, which
+/// an earlier version read as the state.</para>
 ///
 /// <para><b>TFDM does not close out every flight.</b> At ATL a few thousand records sit there
 /// with departure estimates hours old, still being updated. A flight that entered the movement
@@ -33,7 +35,25 @@ internal static class DepartureQueue
         string Phase, string? Callsign, string? Dest, string? Runway, string? Fix, string? Spot,
         int? Seq, DateTime? MoveArea, DateTime? RunwayEntry, DateTime? EstDep, DateTime? OffBlock,
         DateTime? Clearance, double? DelayMin, double? TfdmTaxiOutMin, double? TfdmElapsedMin,
-        string? Apreq, string? Tmi, DateTime LastSeen);
+        string? Apreq, string? Tmi, DateTime LastSeen,
+        // TTP surface-metering terms (TFDM User Guide 5.1.1); null where TFDM did not send them.
+        // TMAT and TOBT exist only for flights in a surface metering program.
+        DateTime? Eobt = null, DateTime? Tobt = null, DateTime? Tmat = null,
+        double? QueueWaitMin = null, double? MeteringHoldMin = null,
+        string? State = null, string? AtcState = null, bool Exempt = false, string? ExemptReason = null,
+        DateTime? QueueEntry = null, DateTime? Aobt = null);
+
+    /// <summary>TFDM departure states that mean the flight has left its stand and not yet taken
+    /// off (Guide 5.1).</summary>
+    public static readonly HashSet<string> MovingStates = new(StringComparer.Ordinal)
+    {
+        "RAMP TAXI OUT", "AT SPOT OUT", "AMA TAXI OUT", "AMA HOLDING", "IN DEPARTURE QUEUE", "LUAW", "TAKE OFF ROLL",
+    };
+    /// <summary>States that mean the flight is still at (or back at) its stand.</summary>
+    public static readonly HashSet<string> StandStates = new(StringComparer.Ordinal)
+    {
+        "SCHEDULED", "FILED", "AT STAND", "STAND METERING HOLD", "STAND RETURN", "TAKE OFF ROLL ABORT",
+    };
 
     public static DateTime? Time(string? s) =>
         DateTime.TryParse(s, CultureInfo.InvariantCulture,
@@ -45,6 +65,15 @@ internal static class DepartureQueue
         if (string.IsNullOrWhiteSpace(s)) return null;
         try { return XmlConvert.ToTimeSpan(s.Trim()).TotalMinutes; }
         catch (FormatException) { return null; }
+    }
+
+    /// <summary>Initial true bearing from point 1 to point 2, 0-360.</summary>
+    public static double Bearing(double lat1, double lon1, double lat2, double lon2)
+    {
+        static double R(double d) => d * Math.PI / 180;
+        var y = Math.Sin(R(lon2 - lon1)) * Math.Cos(R(lat2));
+        var x = Math.Cos(R(lat1)) * Math.Sin(R(lat2)) - Math.Sin(R(lat1)) * Math.Cos(R(lat2)) * Math.Cos(R(lon2 - lon1));
+        return (Math.Atan2(y, x) * 180 / Math.PI + 360) % 360;
     }
 
     static int? Seq(string? s) => int.TryParse(s, NumberStyles.Integer, CultureInfo.InvariantCulture, out var n) ? n : null;
@@ -81,6 +110,14 @@ internal static class DepartureQueue
             if (m > now.AddMinutes(1) || now - m > TimeSpan.FromMinutes(TaxiStaleMin)) return null;
             phase = Taxi;
         }
+        else if (f.FlightState is { } st && MovingStates.Contains(st))
+        {
+            // Pushed but not yet across the movement-area line (or TFDM did not stamp it). The
+            // state must be current: a record that stopped updating keeps its last state forever.
+            if (now - f.LastSeen > TimeSpan.FromMinutes(10)) return null;
+            phase = Taxi;
+        }
+        else if (f.FlightState == "DEPARTED") return null;   // airborne with no runway time: not placeable
         else
         {
             var refT = est ?? obt;
@@ -94,7 +131,18 @@ internal static class DepartureQueue
             f.DepartureFix, f.ActualSpot ?? f.PredictedSpot, Seq(f.DepSeq),
             mae, rwyEntry, est, obt, Time(f.ClearanceDeliveryTime),
             Minutes(f.DelayActual ?? f.DelayCurrent ?? f.DelayPredicted),
-            Minutes(f.TaxiOutEst), Minutes(f.ElapsedTaxi), f.ApreqReleaseTime, f.TmiType, f.LastSeen);
+            Minutes(f.TaxiOutEst), Minutes(f.ElapsedTaxi), f.ApreqReleaseTime, f.TmiType, f.LastSeen,
+            Time(f.Eobt), Time(f.Tobt), Time(f.Tmat), Minutes(f.QueueWait), MeteringHold(f),
+            f.FlightState, f.AtcState, f.IsExempt, f.SmpExemptReason, Time(f.QueueEntry), Time(f.Aobt));
+    }
+
+    /// <summary>Metering hold: what the flight says, else TOBT minus EOBT (the time a program keeps
+    /// it at the stand past when it could push). Null unless both exist.</summary>
+    static double? MeteringHold(TfdmFlight f)
+    {
+        if (Minutes(f.MeteringHold) is { } m) return m;
+        if (Time(f.Tobt) is { } t && Time(f.Eobt) is { } e && t >= e) return (t - e).TotalMinutes;
+        return null;
     }
 
     /// <summary>Classify every record and keep one per callsign. TFDM can hold one flight under
@@ -131,6 +179,35 @@ internal static class DepartureQueue
         if (e.MoveArea is not { } m || e.RunwayEntry is not { } r) return null;
         var min = (r - m).TotalMinutes;
         return min < 0 || min > MaxMeasuredTaxiMin ? null : min;
+    }
+
+    /// <summary>Minutes the flight entered the movement area after (+) or before (-) its TMAT, or
+    /// null when it has no TMAT or has not entered yet. The compliance window itself is a local
+    /// adaptation parameter that the feed does not carry, so the board shows the number.</summary>
+    public static double? TmatDelta(Entry e) =>
+        e.Tmat is { } t && e.MoveArea is { } m ? (m - t).TotalMinutes : null;
+
+    /// <summary>TFDM's predicted runway schedule binned: flights not yet airborne with an
+    /// estimated takeoff (ETOT) in each <paramref name="binMin"/>-minute bin from now, per runway.
+    /// This is TFDM's own prediction; it is what a recommended surface metering program is
+    /// computed from.</summary>
+    public static List<(DateTime T, Dictionary<string, int> ByRunway)> Schedule(
+        IEnumerable<Entry> entries, DateTime now, int aheadMin, int binMin = 15)
+    {
+        var start = new DateTime(now.Ticks - now.Ticks % TimeSpan.FromMinutes(binMin).Ticks, DateTimeKind.Utc);
+        var bins = new List<(DateTime, Dictionary<string, int>)>();
+        for (var t = start; t < now.AddMinutes(aheadMin); t = t.AddMinutes(binMin))
+            bins.Add((t, new Dictionary<string, int>(StringComparer.Ordinal)));
+        foreach (var e in entries)
+        {
+            if (e.Phase == Departed || e.EstDep is not { } est || est < start) continue;
+            var i = (int)((est - start).TotalMinutes / binMin);
+            if (i < 0 || i >= bins.Count) continue;
+            var r = e.Runway ?? "";
+            var d = bins[i].Item2;
+            d[r] = d.TryGetValue(r, out var c) ? c + 1 : 1;
+        }
+        return bins;
     }
 
     public static double? Median(IReadOnlyList<double> xs)

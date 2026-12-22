@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<html lang="en">
+<html lang="en" data-gtk-page>
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
@@ -8,6 +8,11 @@
 <link rel="stylesheet" href="/shared/common.css?v=3">
 <link rel="stylesheet" href="/tdls/airport.css?v=6">
 <link rel="stylesheet" href="/shared/frame.css?v=4">
+<!-- GTK look on the home desktop; phones keep the dark look (shared/gtk.js) -->
+<script src="/shared/gtk.js"></script>
+<link rel="stylesheet" href="/shared/gtk-theme.css">
+<link rel="stylesheet" href="/shared/gtk.css">
+<link rel="stylesheet" href="/tdls/airport.gtk.css">
 </head>
 <body>
 <header>
@@ -20,6 +25,7 @@
         <button type="button" data-mode="live">LIVE</button>
         <button type="button" data-mode="history">HISTORY</button>
     </div>
+    <a class="pos-link" id="posLink" href="#" title="Open the clearance delivery position for this airport">POSITION</a>
     <div class="status-bar">
         <div class="stats" id="stats"></div>
         <div id="status">connecting...</div>
@@ -43,6 +49,6 @@
 <script src="/tdls/airport.js?v=9"></script>
 <script src="/idle-timer.js?v=3"></script>
 <script src="/shared/frame.js?v=4"></script>
-<script src="/shared/disclaimer.js?v=2"></script>
+<script src="/shared/disclaimer.js?v=4"></script>
 </body>
 </html>

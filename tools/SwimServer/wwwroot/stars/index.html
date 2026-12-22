@@ -111,6 +111,11 @@
 </style>
 <link rel="stylesheet" href="/shared/common.css">
 <link rel="stylesheet" href="/shared/frame.css?v=4">
+<!-- GNOME desktop look on desktop browsers (shared/gtk.js decides; mobile keeps the dark theme),
+     loaded last so it wins over the dark theme above -->
+<script src="/shared/gtk.js"></script>
+<link rel="stylesheet" href="/shared/gtk-theme.css">
+<link rel="stylesheet" href="/shared/gtk.css">
 </head>
 <body>
 <a class="nav-home" href="/">&larr; HOME</a>
@@ -207,14 +212,21 @@ async function selectArtcc(id) {
     el.classList.toggle("active", el.dataset.id === id);
   $("facilities").innerHTML = `<div class="placeholder"><span class="spinner"></span>Loading ${id}… (This may take a few seconds)</div>`;
   try {
-    const data = await fetch(`/api/stars/artcc/${encodeURIComponent(id)}`).then(r => r.json());
+    // The four requests are independent: start them together so a slow one does not hold up
+    // the rest (the picker used to wait on each in turn).
+    const pArtcc = fetch(`/api/stars/artcc/${encodeURIComponent(id)}`).then(r => r.json());
+    const pMaps = fetch(`/api/stars/videoMaps/${encodeURIComponent(id)}`).then(r => r.json()).catch(() => ({available:[]}));
+    const pTais = fetch("/api/tais").then(r => r.json()).catch(() => []);
+    const pTcps = fetch("/api/tais/tcps").then(r => r.json()).catch(() => []);
+    const data = await pArtcc;
+    await rangesReady;
     if (!data.facilities || data.facilities.length === 0) {
       $("facilities").innerHTML = `<div class="nostars">No STARS-configured facilities in ${id}.</div>`;
       return;
     }
     // Video maps come from vNAS's public file store, fetched on demand and cached server-side,
     // so the count is what the ARTCC publishes rather than what happens to be on disk.
-    const avail = await fetch(`/api/stars/videoMaps/${encodeURIComponent(id)}`).then(r => r.json()).catch(() => ({available:[]}));
+    const avail = await pMaps;
     const cachedNote = avail.source === "vnas" ? ` (${avail.cached} cached)` : "";
     const mapsBanner = avail.available.length
       ? `<div style="padding:8px 16px;background:#0a2a0a;border-bottom:1px solid #1a3a1a;color:#6f6;font-size:11px;">${avail.available.length} video maps for ${id}${cachedNote}</div>`
@@ -229,12 +241,12 @@ async function selectArtcc(id) {
     // the picker didn't. Best-effort; facilities with no TAIS feed just show no count.
     const taisCounts = {};
     try {
-      for (const t of await fetch("/api/tais").then(r => r.json())) taisCounts[t.facility] = t.trackCount;
+      for (const t of await pTais) taisCounts[t.facility] = t.trackCount;
     } catch {}
     // Live active controller positions (TCPs owning tracks) per facility.
     const tcpByFac = {};
     try {
-      for (const t of await fetch("/api/tais/tcps").then(r => r.json())) tcpByFac[t.facility] = t;
+      for (const t of await pTcps) tcpByFac[t.facility] = t;
     } catch {}
     const facilityRows = data.facilities.map(f => {
       const areas = Array.isArray(f.areas) ? f.areas.filter(a => a && a.id) : [];
@@ -297,8 +309,8 @@ async function selectArtcc(id) {
           // Find the facility ID from the profile name prefix: "{FACILITY}_..."
           const pname = el.dataset.profile;
           const facId = (data.facilities.find(f => pname.startsWith(f.id + "_")) || data.facilities[0]).id;
-          location.href = `/stars/${encodeURIComponent(id)}/${encodeURIComponent(facId)}?profile=${encodeURIComponent(pname)}`
-            + (replayMode ? "&replay=1" : "");   // a profile is a display config — it applies to replay too
+          SwimLaunch.open(`/stars/${encodeURIComponent(id)}/${encodeURIComponent(facId)}?profile=${encodeURIComponent(pname)}`
+            + (replayMode ? "&replay=1" : ""));   // a profile is a display config — it applies to replay too
         };
       }
     }
@@ -307,8 +319,8 @@ async function selectArtcc(id) {
       if (areaId) q.push(`area=${encodeURIComponent(areaId)}`);
       if (tcp) q.push(`tcp=${encodeURIComponent(tcp)}`);
       if (replayMode) q.push("replay=1");
-      location.href = `/stars/${encodeURIComponent(id)}/${encodeURIComponent(facId)}`
-        + (q.length ? `?${q.join("&")}` : "");
+      SwimLaunch.open(`/stars/${encodeURIComponent(id)}/${encodeURIComponent(facId)}`
+        + (q.length ? `?${q.join("&")}` : ""));
     };
     // Position chip → open signed on to that TCP, which also binds its DCB map group.
     for (const el of document.querySelectorAll("#facilities .tcp-chip")) {
@@ -347,9 +359,12 @@ async function selectArtcc(id) {
   el.classList.add("on");
 })();
 
-loadTaisRanges().then(loadArtccs);
+// The ARTCC list does not need the replay ranges; only a facility list does (selectArtcc).
+const rangesReady = loadTaisRanges();
+loadArtccs();
 </script>
+<script src="/shared/launch.js"></script>
 <script src="/shared/frame.js?v=4"></script>
-<script src="/shared/disclaimer.js?v=2"></script>
+<script src="/shared/disclaimer.js?v=4"></script>
 </body>
 </html>

@@ -38,10 +38,10 @@ static class NasRoutes
         // "delay" number: TBFM's hold is airborne arrival metering (and is a chain MAXIMUM, never
         // a sum — a center that has absorbed the hold reads ~0 one point downstream), while
         // TFDM's is surface and departure constraint. An airport can have one without the other.
-        // Per-callsign delay state for the map's "by delay" (TSD) color mode: the TBFM metering
-        // hold (chain maximum) and any EDCT SFDPS carries. Polled by the page and joined to the
-        // stream by callsign, rather than added to the stream's wire rows, because it changes on
-        // a different clock and only one color mode wants it.
+        // Per-callsign delay state for the TSD's color-by-delay: the TBFM metering hold (chain
+        // maximum) and any EDCT SFDPS carries. Polled by the TSD page and joined to the stream by
+        // callsign, rather than added to the stream's wire rows, because it changes on a
+        // different clock and only that mode wants it.
         //
         // EDCT is SFDPS's controlled departure time, which stays on the plan after takeoff: on
         // an airborne target it means "was given a slot", not "is waiting for one". LADD flights
@@ -103,6 +103,70 @@ static class NasRoutes
             return Results.Json(new { ts = DateTime.UtcNow.ToString("o"), airports = rows }, ctx.JsonOpts);
         });
 
+        // fly.faa.gov-style airport status for the TSD (AirportStatus has the rules and where
+        // each input comes from). Every airport with any input is listed, green ones included,
+        // so the window can say how many were looked at.
+        app.MapGet("/api/tfm/airport-status", () =>
+        {
+            var now = DateTime.UtcNow;
+            var nasr = ctx.GetNasr();
+            var tbfm = new Dictionary<string, (double Avg, double Max, int Delayed, int Metered)>(StringComparer.OrdinalIgnoreCase);
+            foreach (var o in ctx.Tbfm.AirportsSnapshot())
+            {
+                var j = System.Text.Json.JsonSerializer.SerializeToElement(o, ctx.JsonOpts);
+                var apt = AirportStatus.Lid(j.GetProperty("apt").GetString());
+                if (apt.Length == 0) continue;
+                var delayed = j.GetProperty("delayed").GetInt32();
+                var sum = j.GetProperty("delayMin").GetDouble();
+                tbfm[apt] = (delayed > 0 ? sum / delayed : 0, j.GetProperty("maxDelayMin").GetDouble(),
+                             delayed, j.GetProperty("metered").GetInt32());
+            }
+
+            // Flights bound here holding an EDCT and still on the ground.
+            var edcts = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+            foreach (var f in ctx.Flights.Values)
+            {
+                if (string.IsNullOrEmpty(f.EdctTime) || string.IsNullOrEmpty(f.Destination)) continue;
+                if (f.FlightStatus is "CANCELLED" or "COMPLETED") continue;
+                if ((now - f.LastSeen).TotalMinutes > 60) continue;
+                if (!string.IsNullOrEmpty(f.ActualDepartureTime)) continue;
+                if (f.Latitude is not null && f.GroundSpeed is > 40) continue;
+                var apt = AirportStatus.Lid(f.Destination);
+                edcts[apt] = edcts.GetValueOrDefault(apt) + 1;
+            }
+
+            var gs = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var r in ctx.Tfms.ActiveRestrictions())
+                if (AirportStatus.IsGroundStop(r.Type, r.Category))
+                    foreach (var a in AirportStatus.RestrictionAirports(r.Airports, r.Element)) gs.Add(a);
+
+            var rows = new List<object>();
+            foreach (var apt in tbfm.Keys.Union(edcts.Keys).Union(gs).Distinct(StringComparer.OrdinalIgnoreCase))
+            {
+                tbfm.TryGetValue(apt, out var t);
+                var (color, reason) = AirportStatus.Classify(new AirportStatus.Input(
+                    GroundStop: gs.Contains(apt), Edcts: edcts.GetValueOrDefault(apt), DelayMin: t.Avg));
+                double? lat = null, lon = null;
+                if (nasr is not null)
+                {
+                    var p = ctx.LookupAirport(apt, nasr) ?? ctx.LookupAirport("K" + apt, nasr);
+                    if (p is not null) { lat = p.Lat; lon = p.Lon; }
+                }
+                rows.Add(new
+                {
+                    apt, lat, lon, color, reason,
+                    avgHoldMin = Math.Round(t.Avg, 1), maxHoldMin = t.Max, held = t.Delayed, metered = t.Metered,
+                    edcts = edcts.GetValueOrDefault(apt), groundStop = gs.Contains(apt),
+                });
+            }
+            return Results.Json(new
+            {
+                ts = now.ToString("o"),
+                legend = AirportStatus.Legends.Select(l => new { color = l.Color, text = l.Text }),
+                airports = rows,
+            }, ctx.JsonOpts);
+        });
+
         // The map itself. Served through AssetVersion.Stamp rather than SendFileAsync, so the
         // ?v= on nas.js/nas.css is always the newest asset mtime and a returning browser cannot
         // be left on a cached build. The pages that hand-maintain a ?v=N are the ones that got
@@ -132,6 +196,13 @@ static class NasRoutes
         app.MapGet("/tfm/tsd", (HttpContext c) => StampDir(c, "tsd"));
         app.MapGet("/tfm/tsd/{apt:regex(^[A-Za-z0-9]+$)}", (HttpContext c) => StampDir(c, "tsd"));
         app.MapGet("/tfm/sectors", (HttpContext c) => StampDir(c, "tsd"));
+        // The Route Management Tool (rmt/): CDR, NFDC and Playbook query tools. Its map window is
+        // the TSD scope with no flights (tsd.js RMT_MAP), as RMT's map is a separate window.
+        app.MapGet("/tfm/rmt", (HttpContext c) => StampDir(c, "rmt"));
+        app.MapGet("/tfm/rmt/map", (HttpContext c) => StampDir(c, "tsd"));
+        // The TMU workstation: a desktop whose windows are the TFM tools (TSD, FSM, TGUI, TFDM...),
+        // started from the thin client webtop or the Applications menu. See tfmws/ws.js.
+        app.MapGet("/tfm/ws", (HttpContext c) => StampDir(c, "tfmws"));
 
         // Viewport-bounded delta stream. Registered before any /nas/{...} parameter route would
         // be, so the literal segment wins (the same ordering trap as /asdex/ws/{airport}).
@@ -187,6 +258,18 @@ static class NasRoutes
         // and reports its byte length. That is measured on request rather than every pass because
         // serializing ~12k targets twice a second to produce a number nobody reads would be the
         // sort of self-inflicted cost this index is trying to avoid.
+        // Every recent identity split and the reason for it. Operator-only like /api/nas/stats:
+        // it is the index's internals, and a split is otherwise visible only as a target that
+        // changed id.
+        app.MapGet("/api/nas/splits", (HttpContext http, string? q) =>
+        {
+            if (!LaddService.OperatorView(http)) return LaddService.OperatorOnly();
+            var notes = ctx.Nas.RecentSplits();
+            var list = string.IsNullOrWhiteSpace(q) ? notes
+                : notes.Where(n => n.Record.Contains(q, StringComparison.OrdinalIgnoreCase)).ToList();
+            return Results.Json(new { count = list.Count, splits = list });
+        });
+
         app.MapGet("/api/nas/stats", (HttpContext http, int? payload) =>
         {
             if (!LaddService.OperatorView(http)) return LaddService.OperatorOnly();
@@ -263,10 +346,11 @@ static class NasRoutes
                 // from a count that went up.
                 if (dupes == 1 && ent.DupOf == 0) continue;
                 if (want is not null && !want.Contains(ent.Cls.ToString())) continue;
-                if (ent.Positioned && (ent.Lat < s || ent.Lat > n || ent.Lon < w || ent.Lon > e)) continue;
+                var at = ent.Drawn(dedupe == 1);
+                if (ent.Positioned && (at.Lat < s || at.Lat > n || at.Lon < w || at.Lon > e)) continue;
                 matched++;
                 if (rows.Count >= cap) continue;
-                rows.Add(delta == 1 ? ent.ToDelta() : ent.ToJson());
+                rows.Add(delta == 1 ? ent.ToDelta(dedupe == 1) : ent.ToJson());
             }
             return Results.Json(new
             {

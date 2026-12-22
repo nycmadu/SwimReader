@@ -1,0 +1,52 @@
+<!DOCTYPE html>
+<html lang="en" data-sim>
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>POET</title>
+<link rel="stylesheet" href="/shared/common.css">
+<link rel="stylesheet" href="/tfm/poet.css">
+<link rel="stylesheet" href="/shared/frame.css">
+</head>
+<body class="poet-page">
+<!-- POET is a Windows MDI application (POET v2.2 User Guide, Figures 2, 3, 8, 20, 38, 54, 85,
+     89, 90, 93): the POET main window with File/Edit/View/Go/Report/Tools/Window/Help menus,
+     the toolbar and the status bar under it, and child windows inside: POET Home with its
+     blue function list, the Search Builder, and the Search Results Table, Charts and Map. Every
+     feature's source or deviation is in docs/fidelity/postops.md. -->
+<div class="pt-app" id="app">
+    <div class="pt-title"><span class="pt-ico"></span><span id="appTitle">POET [POET 2.2]</span>
+        <span class="pt-wbtns"><button disabled>_</button><button disabled>&#9633;</button><button id="appClose" title="Close">&#10005;</button></span></div>
+    <div class="pt-menubar" id="menubar">
+        <span data-m="file">File</span><span data-m="edit">Edit</span><span data-m="view">View</span>
+        <span data-m="go">Go</span><span data-m="report">Report</span><span data-m="tools">Tools</span>
+        <span data-m="window">Window</span><span data-m="help">Help</span>
+    </div>
+    <div class="pt-toolbar" id="toolbar">
+        <button data-t="back"><i class="ic-back"></i>Back</button>
+        <button data-t="fwd"><i class="ic-fwd"></i>Forward</button>
+        <button data-t="history"><i class="ic-hist"></i>History</button>
+        <button data-t="new"><i class="ic-new"></i>New</button>
+        <button data-t="open"><i class="ic-open"></i>Open</button>
+        <button data-t="save"><i class="ic-save"></i>Save</button>
+        <button data-t="print"><i class="ic-print"></i>Print</button>
+        <button data-t="note"><i class="ic-note"></i>Note</button>
+        <button data-t="metrics"><i class="ic-metrics"></i>Metrics</button>
+        <button data-t="mining"><i class="ic-mining"></i>Data Mining</button>
+        <button data-t="combine"><i class="ic-combine"></i>Combine</button>
+        <button data-t="routes"><i class="ic-routes"></i>Routes</button>
+    </div>
+    <div class="pt-status" id="statusbar"><span class="pt-led" id="led"></span><span id="status">Ready</span></div>
+    <div class="pt-mdi" id="mdi"></div>
+</div>
+<div class="pt-menu" id="menu" hidden></div>
+<script src="/tfm/poet-model.js"></script>
+<script src="/tfm/gif.js"></script>
+<script src="/tfm/poet-mapov.js"></script>
+<script src="/tfm/poet-map.js"></script>
+<script src="/tfm/poet.js"></script>
+<script src="/idle-timer.js?v=3"></script>
+<script src="/shared/frame.js"></script>
+<script src="/shared/disclaimer.js?v=4"></script>
+</body>
+</html>

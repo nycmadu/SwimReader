@@ -228,6 +228,59 @@ function renderNow() {
     requestAnimationFrame(render);
 }
 
+
+// ── Flights, not records ──────────────────────────────────────
+// Each center's ERAM publishes its own copy of a flight plan under its own GUFI, so one airplane
+// can arrive as two or three records. The server groups them (FlightGroups.cs) into one flight
+// (`flightKey`), marks the copy that represents it (`flightPrimary`, omitted = true) and gives
+// the flight a lifecycle. With ONE ROW PER FLIGHT on, only that copy is listed.
+const LIFE_LABEL = {
+    AIRBORNE: 'Airborne: radar positions arriving',
+    PROPOSED: 'Proposed: filed, not departed',
+    LANDED: 'Landed: SFDPS reported COMPLETED',
+    CANCELLED: 'Cancelled',
+    ENDED: 'Updates ended: SFDPS DROPPED and no radar for 60 s (left FAA airspace, went VFR, or landing never reported)',
+    NO_RADAR: 'No radar: plan still ACTIVE but no position for 60 s',
+    ARRIVED: 'Arrived: radar stopped within 20 nm of the destination, low over the field (SFDPS never reported the landing)',
+    LEFT: 'Left FAA airspace: radar stopped, destination is outside the US',
+};
+function lifeOf(f) {
+    if (f._historical) return 'HISTORICAL';
+    if (f.lifecycle) return f.lifecycle;
+    // Not grouped yet (first seconds after a restart): fall back to the raw status.
+    return f.flightStatus === 'ACTIVE' ? 'AIRBORNE' : f.flightStatus === 'DROPPED' ? 'ENDED'
+        : f.flightStatus === 'COMPLETED' ? 'LANDED' : (f.flightStatus || 'PROPOSED');
+}
+function passesStatus(f, fStatus) {
+    const life = lifeOf(f);
+    if (fStatus === 'historical') return life === 'HISTORICAL';
+    if (life === 'HISTORICAL') return false;
+    if (fStatus === 'active') return life === 'AIRBORNE';
+    if (fStatus === 'dropped') return life === 'ENDED' || life === 'NO_RADAR' || life === 'LEFT';
+    if (fStatus === 'proposed') return life === 'PROPOSED';
+    if (fStatus === 'landed') return life === 'LANDED' || life === 'ARRIVED' || life === 'CANCELLED';
+    return true;                                    // 'all'
+}
+const mergeCopiesEl = document.getElementById('mergeCopies');
+// flightKey -> gufi of the copy to list. The server's pick, unless that copy is missing here
+// (a pick that changed since the other copy's last update): then the freshest copy, so a flight
+// can never end up with no row at all.
+function representatives() {
+    const best = new Map();
+    for (const f of allFlights.values()) {
+        if (f._historical || !f.flightKey) continue;
+        const cur = best.get(f.flightKey);
+        const score = (f.flightPrimary === false ? 0 : 1e6) - (f.posAge == null ? 1e5 : f.posAge);
+        if (!cur || score > cur.score) best.set(f.flightKey, { gufi: f.gufi, score });
+    }
+    return best;
+}
+function hiddenCopy(f, reps) {
+    if (!reps || f._historical || !f.flightKey) return false;
+    const r = reps.get(f.flightKey);
+    return !!r && r.gufi !== f.gufi;
+}
+
 function render() {
     renderPending = false;
     lastRenderAt = Date.now();
@@ -247,19 +300,17 @@ function render() {
 
     filtered = [];   // module-level — drives renderViewport
     let histMatchesHidden = 0;
+    const reps = mergeCopiesEl && mergeCopiesEl.checked ? representatives() : null;
     for (const f of allFlights.values()) {
         const isHist = !!f._historical;
 
-        let passesStatus;
-        if (fStatus === 'historical')      passesStatus = isHist;
-        else if (fStatus === 'active')     passesStatus = !isHist && f.flightStatus === 'ACTIVE';
-        else if (fStatus === 'dropped')    passesStatus = !isHist && f.flightStatus === 'DROPPED';
-        else                                passesStatus = true;
+        const okStatus = passesStatus(f, fStatus);
 
-        if (!passesStatus && isHist && searching && matchesSearch(f, q))
+        if (!okStatus && isHist && searching && matchesSearch(f, q))
             histMatchesHidden++;
 
-        if (!passesStatus) continue;
+        if (!okStatus) continue;
+        if (hiddenCopy(f, reps)) continue;
         if (fFacility && f.reportingFacility !== fFacility) continue;
         // SECTOR filter: match controlling OR either side of a handoff so
         // flights being handed in/out of the sector still show up in its view.
@@ -545,7 +596,10 @@ function renderRow(f, selClass, index) {
         ? f.controllingFacility + (f.controllingSector ? '/' + f.controllingSector : '')
         : '';
     const histCls = f._historical ? ' historical' : '';
-    const stCls = f._historical ? 'historical' : (f.flightStatus || '').toLowerCase();
+    const life = lifeOf(f);
+    const stCls = 'life-' + life.toLowerCase();
+    const stTitle = (LIFE_LABEL[life] || life) + (f.flightStatus ? ' (SFDPS: ' + f.flightStatus + ')' : '')
+        + (f.flightCopies ? ' · ' + f.flightCopies.length + ' center copies' : '');
     const pinState = pinRecords.get(f.gufi);
     const pinCls = !pinState ? '' : (pinState.pinned ? ' pinned' : ' grace');
     const pinChar = pinState && pinState.pinned ? '★' : '☆';
@@ -567,7 +621,7 @@ function renderRow(f, selClass, index) {
         <span class="sector" title="${sector}">${sector}</span>
         <span class="sqk">${f.squawk || ''}</span>
         <span class="dl ${f.dataLinkCode && f.dataLinkCode.includes('J') ? 'yes' : 'no'}">${f.dataLinkCode && f.dataLinkCode.includes('J') ? 'J' : ''}</span>
-        <span class="st ${stCls}"></span>
+        <span class="st ${stCls}" title="${esc(stTitle)}"></span>
     </div>`;
 }
 
@@ -681,9 +735,17 @@ function renderDetailHeader(d) {
         statEl.textContent = 'HISTORICAL';
         statEl.className = 'status-badge historical';
     } else {
-        statEl.textContent = d.flightStatus || '';
+        statEl.textContent = (d.flightStatus || '') + (d.statusInferred ? '*' : '');
         statEl.className = 'status-badge ' + (d.flightStatus || '').toLowerCase();
+        // SFDPS said DROPPED, then kept sending radar positions on this flight; see DroppedStatus.
+        statEl.title = d.statusInferred
+            ? 'SFDPS reports DROPPED, but radar positions are still arriving, so this is shown as ACTIVE.'
+            : (d.flightStatus === 'DROPPED'
+                ? 'SFDPS: updates stopped before landing. Not necessarily on the ground; often a center that handed the flight off.'
+                : '');
     }
+    const life = lifeOf(d);
+    if (life !== 'HISTORICAL') statEl.title = (LIFE_LABEL[life] || life) + (statEl.title ? '\n' + statEl.title : '');
     document.getElementById('eventCount').textContent = d.events ? ` (${d.events.length})` : '';
 }
 
@@ -1768,6 +1830,13 @@ if (searchFieldEl) {
     });
 }
 filterStatus.addEventListener('change', () => { renderNow(); saveSearchToUrl(); });
+if (mergeCopiesEl) {
+    try { const v = localStorage.getItem('ft.mergeCopies'); if (v !== null) mergeCopiesEl.checked = v === '1'; } catch { }
+    mergeCopiesEl.addEventListener('change', () => {
+        try { localStorage.setItem('ft.mergeCopies', mergeCopiesEl.checked ? '1' : '0'); } catch { }
+        renderNow();
+    });
+}
 filterFacility.addEventListener('change', () => {
     // Facility changed → narrow the sector list to that facility (or disable it for All).
     rebuildSectorDropdown();
@@ -1812,7 +1881,7 @@ async function loadPinState() {
     } catch (e) { console.error('loadPinState failed', e); }
 }
 // Refresh pin state every 60s so multiple users stay in sync
-setInterval(loadPinState, 60000);
+SwimLive.every(loadPinState, 60000);
 loadPinState();
 
 function showConfirm(title, body, onConfirm, dangerLabel) {
@@ -1906,10 +1975,10 @@ if (exportBtn) {
         const q = searchTerm.toUpperCase();
 
         const rows = [];
+        const reps = mergeCopiesEl && mergeCopiesEl.checked ? representatives() : null;
         for (const f of allFlights.values()) {
-            if (fStatus === 'historical' && !f._historical) continue;
-            if (fStatus === 'active' && (f.flightStatus !== 'ACTIVE' || f._historical)) continue;
-            if (fStatus === 'dropped' && (f.flightStatus !== 'DROPPED' || f._historical)) continue;
+            if (!passesStatus(f, fStatus)) continue;
+            if (hiddenCopy(f, reps)) continue;
             if (fFacility && f.reportingFacility !== fFacility) continue;
             if (fRules && f.flightRules !== fRules) continue;
             if (q && !matchesSearch(f, q)) continue;
@@ -1953,10 +2022,10 @@ if (exportBtn) {
 
 // ── Auto-refresh selected flight every 3s ────────────────────
 const _fdioDetailRefresh = () => { if (selectedGufi && !(currentDetail && currentDetail._purged)) fetch(`/api/flights/${encodeURIComponent(selectedGufi)}`).then(r => r.ok ? r.json() : null).then(d => { if (d) { currentDetail = d; currentDetail._purged = false; renderDetailHeader(d); renderActiveTab(); } }).catch(() => {}); };
-let _fdioDetailTimer = setInterval(_fdioDetailRefresh, 3000);
+let _fdioDetailTimer = SwimLive.every(_fdioDetailRefresh, 3000);
 
 window.idleOnPause = () => { if (ws) { ws.onclose = null; ws.close(); ws = null; } clearInterval(_fdioDetailTimer); };
-window.idleOnResume = () => { connect(); _fdioDetailTimer = setInterval(_fdioDetailRefresh, 3000); };
+window.idleOnResume = () => { connect(); _fdioDetailTimer = SwimLive.every(_fdioDetailRefresh, 3000); };
 
 // ── Init ─────────────────────────────────────────────────────
 connect();

@@ -1,93 +1,227 @@
 /* ── TGUI-style timelines (/tbfm/{apt}/tgui) ──────────────────────────────────
- * Loaded after tbfm.css. Colors are ours, not the real TGUI's (site-adapted, unpublished).
+ * Loaded after tbfm.css. The color roles (green ETA, yellow unfrozen STA, blue frozen STA, orange
+ * untracked, the delay scale) are the TGUI's documented ones; the exact shades are site
+ * adaptation and not published, so these are picked to read like the real screen on black.
  * ──────────────────────────────────────────────────────────────────────────── */
 
+.tgui-page {
+    --tg-eta: #3fdc3f;
+    --tg-unfrz: #f2f24a;
+    --tg-frz: #6ab4ff;
+    --tg-orange: #ff9a1a;
+    --tg-gray: #9a9a9a;
+    --tg-red: #ff4040;
+    --tg-plum: #dda0dd;
+    --tg-line: #d8d8d8;
+}
+.tg-clock { font-family: 'Courier New', 'DejaVu Sans Mono', monospace; font-size: 22px; color: #fff; letter-spacing: 1px; }
 
-.tg-bar {
-    display: flex; flex-wrap: wrap; gap: 6px 16px; align-items: center;
-    padding: 8px 18px; border-bottom: 1px solid #222; background: #060606;
-    font-size: 11px; color: #888;
-}
-.tg-bar label { display: flex; gap: 6px; align-items: center; letter-spacing: 1px; }
-.tg-bar select, .tg-bar input {
-    background: #111; color: #ddd; border: 1px solid #333; font: inherit; padding: 2px 4px;
-}
-.tg-bar input { width: 140px; }
-.tg-count { margin-left: auto; color: #777; }
-
-.tg-chips { display: flex; flex-wrap: wrap; gap: 4px; padding: 6px 18px; border-bottom: 1px solid #1a1a1a; }
-.tg-chip {
-    background: #0c0c0c; color: #999; border: 1px solid #333; font: 11px inherit;
-    font-family: inherit; padding: 2px 7px; cursor: pointer;
-}
-.tg-chip b { color: #cccc44; font-weight: normal; margin-left: 3px; }
-.tg-chip.on { background: #2a2a10; color: #eee; border-color: #888835; }
-.tg-chip.idle { opacity: .5; }
 
 .tg-wrap { display: flex; gap: 0; padding: 6px 8px; overflow-x: auto; min-height: 360px; background: #000; }
-.tg-col { flex: none; background: #000; border: 1px solid #2a2a2a; display: flex; flex-direction: column; }
+.tg-col { flex: none; background: #000; border: 1px solid #1c1c1c; display: flex; flex-direction: column; }
 .tg-col + .tg-col { border-left: none; }
 .tg-head {
-    height: 26px; box-sizing: border-box; padding: 0 10px; display: flex; gap: 10px; align-items: center;
+    height: 22px; box-sizing: border-box; padding: 0 10px; display: flex; gap: 10px; align-items: center;
     border-bottom: 1px solid #1a1a1a; font-size: 11px; color: #777; white-space: nowrap; overflow: hidden;
 }
-.tg-name { color: #cccc44; font-size: 13px; letter-spacing: 1px; }
-.tg-sub { overflow: hidden; text-overflow: ellipsis; }
 .tg-stats { margin-left: auto; }
 .tg-stats b { color: #ccc; font-weight: normal; }
 .tg-empty { color: #666; padding: 40px 18px; font-size: 12px; }
 
-/* The ladder itself: plain sans, white on black, after the way the TMU timeline tools read. */
-.tg-svg { display: block; font-family: 'Segoe UI', Roboto, 'Helvetica Neue', Arial, sans-serif; font-size: 15px; }
-.tg-rail { stroke: #e6e6e6; stroke-width: 1.5; }
-.tg-tick5 { stroke: #e6e6e6; stroke-width: 1.5; }
-.tg-tick { stroke: #bdbdbd; stroke-width: 1.5; }
-.tg-base { stroke: #e6e6e6; stroke-width: 2.5; }
-.tg-min { fill: #f2f2f2; font-size: 17px; }
-.tg-hr { fill: #8a8a8a; font-size: 10px; letter-spacing: 1px; }
-.tg-ref { fill: #3ddc5a; font-size: 16px; letter-spacing: 1px; }
-.tg-side { fill: #f2f2f2; font-size: 15px; }
-.tg-sidesub { fill: #cfcfcf; font-size: 13px; letter-spacing: 1px; }
+.tg-sidek { color: #9a9a9a; letter-spacing: 1px; }
+.tg-head .tg-stats { margin: 0 auto; }
+
+/* The timeline itself: a fixed-width font, as on the TGUI, on black. */
+.tg-svg {
+    display: block; font-family: 'Courier New', 'DejaVu Sans Mono', 'Liberation Mono', monospace;
+    font-size: 13px;
+}
+.tg-rail { stroke: var(--tg-line); stroke-width: 1; }
+.tg-tick { stroke: var(--tg-line); stroke-width: 1; }
+.tg-refline { stroke: #fff; stroke-width: 2; }
+.tg-min { fill: #fff; font-size: 12px; }
+.tg-hr { fill: #fff; }
+.tg-lbl { fill: #e8e8e8; font-size: 11px; }
+.tg-numbox { fill: none; stroke: #e8e8e8; stroke-width: 1; }
+.tg-reftype { fill: var(--tg-eta); font-size: 11px; }
+.tg-fh { stroke: var(--tg-eta); stroke-width: 3; }
+.tg-fh.prop { stroke-dasharray: 2 2; }
 
 .tg-tag { cursor: pointer; }
-.tg-tag .tg-lead { fill: none; stroke: #555; stroke-width: 1; }
-.tg-tag text { fill: #f2f2f2; font-size: 15px; }
-.tg-tag.unfrz text { fill: #29b6f6; }
-.tg-tag .chev { font-weight: bold; }
-.tg-tag.eta text { opacity: .85; }
-.tg-tag .ty { fill: #8f8f8f; font-size: 12px; }
-.tg-tag .dly { fill: #e0b040; }
-.tg-tag .dly.big { fill: #ff5555; font-weight: bold; }
-.tg-tag .dly.neg { fill: #7fa8f0; }
-.tg-tag .dly.sm { fill: #888; }
-.tg-tag .fl { fill: #ff8c00; }
+.tg-tag .cs { font-size: 13px; }
+.tg-tag .dly { font-size: 13px; }
 .tg-tag.dim { opacity: .25; }
-.tg-tag.hit text .cs { fill: #ffff66; }
-.tg-tag.hov .tg-lead, .tg-tag.pick .tg-lead { stroke: #cccc44; }
-.tg-tag.hov text .cs, .tg-tag.pick text .cs { fill: #ffff66; text-decoration: underline; }
+.tg-tag.hov .cs { text-decoration: underline; }
 
-.frz-k { color: #eee; }
-.unfrz-k { color: #29b6f6; }
+.d-red { fill: var(--tg-red); color: var(--tg-red); }
+.d-orange { fill: var(--tg-orange); color: var(--tg-orange); }
+.d-yellow { fill: var(--tg-unfrz); color: var(--tg-unfrz); }
+.d-green { fill: var(--tg-eta); color: var(--tg-eta); }
+.d-gray { fill: var(--tg-gray); color: var(--tg-gray); }
+.k-eta { color: var(--tg-eta); }
+.k-unfrz { color: var(--tg-unfrz); }
+.k-frz { color: var(--tg-frz); }
+.k-orange { color: var(--tg-orange); }
+.k-fh { color: var(--tg-eta); }
 
-.tg-pop {
-    position: fixed; right: 12px; bottom: 12px; z-index: 50; width: 360px; max-width: calc(100vw - 24px);
-    max-height: 60vh; overflow: auto;
-    background: #0a0a0a; border: 1px solid #888835; padding: 8px 10px; font-size: 11px; color: #ccc;
-    box-shadow: 0 4px 20px #000;
-}
-.tg-pophead { font-size: 13px; color: #cccc44; display: flex; gap: 8px; align-items: baseline; }
-.tg-pophead .dim { color: #888; font-size: 11px; }
-.tg-x { margin-left: auto; background: none; border: none; color: #999; font-size: 18px; cursor: pointer; }
-.tg-popline { color: #999; margin-top: 3px; }
 .tg-chain { border-collapse: collapse; margin: 6px 0; width: 100%; }
-.tg-chain th { color: #666; font-weight: normal; text-align: left; font-size: 10px; }
-.tg-chain td, .tg-chain th { padding: 1px 6px 1px 0; }
+.tg-chain th { text-align: left; }
+.tg-chain td, .tg-chain th { padding: 1px 6px 1px 2px; }
 .tg-chain td.num { text-align: right; }
-.tg-route { color: #777; word-break: break-all; margin-bottom: 6px; }
-.tg-pop a { color: #cccc44; }
+.tg-route { word-break: break-all; margin: 4px 0; font-weight: normal; }
 
-@media (max-width: 760px) {
-    .tg-bar { padding: 6px 10px; }
-    .tg-count { margin-left: 0; width: 100%; }
-    .tg-chips { padding: 6px 10px; }
+/* ── The real screen (2026-12-20) ────────────────────────────────────────────
+ * Measured off TBFM screenshots in the user's reference folder (TBFM briefing timeline crop,
+ * TMA NEW_YORK TGUI; not in the repo): pure X11 colors on black (ETA #00ff00, yellow #ffff00,
+ * rails, ticks and labels #ffffff), a thin, unbolded sans at ~12px for tags and minutes, no
+ * boxes around timelines, the window manager's tan title bar "Timelines for TMA ...", and a
+ * message line with the clock in large white sans and the airport and configuration beside it. */
+.tgui-page {
+    --tg-eta: #00ff00;
+    --tg-unfrz: #ffff00;
+    --tg-frz: #6ab4ff;
+    --tg-orange: #ffa500;
+    --tg-line: #ffffff;
 }
+.tg-x11 { position: fixed; inset: 0; display: flex; flex-direction: column; background: #000; }
+.tg-wm {
+    height: 17px; line-height: 17px; text-align: center; font: 11px Helvetica, Arial, sans-serif;
+    color: #3b2208; background: linear-gradient(#c9a57b, #b18c62 55%, #9c7750);
+    border-bottom: 1px solid #5d350e; user-select: none;
+}
+.tg-msg { display: flex; align-items: baseline; gap: 60px; padding: 2px 6px 0; height: 30px; box-sizing: border-box; }
+.tg-msg .tg-clock { font: bold 26px Helvetica, Arial, sans-serif; letter-spacing: 0; color: #fff; }
+.tg-cfg { font: 13px Helvetica, Arial, sans-serif; color: #fff; white-space: pre; }
+.tg-x11 .tg-wrap { padding: 0 4px 4px; min-height: 340px; }
+.tg-x11 .tg-col { border: none; }
+.tg-x11 .tg-head { border-bottom: none; color: #666; font-size: 10px; }
+.tg-x11 .tg-head .tg-stats b { color: #aaa; }
+.tg-svg { font-family: Helvetica, Arial, 'Liberation Sans', sans-serif; font-size: 12px; }
+.tg-tag .cs, .tg-tag .dly { font-size: 12.5px; font-weight: normal; }
+.tg-min { font-size: 12px; }
+.tg-lbl, .tg-reftype { font-size: 11px; }
+.tg-lbl { fill: #fff; }
+
+/* ── Motif dialogs (TI 6480.10 ch. 5, the TGUI setup windows) ─────────────
+   Gray #c4c4c4 panels, a pure-blue title bar with white bold text, black bold labels in a
+   Helvetica face, wheat-colored entry fields and raised gray push buttons. */
+.mo-title {
+    background: #0000fc; color: #fff; text-align: center; padding: 3px 8px;
+    font: bold 12px Helvetica, Arial, sans-serif; border-bottom: 1px solid #000;
+}
+
+/* A Motif window over the timelines: positioned, dragged by its title bar (tgui.js). */
+html, body.tgui-page { margin: 0; height: 100%; overflow: hidden; background: #000; }
+.mo-win {
+    position: fixed; z-index: 20; min-width: 240px; max-width: calc(100vw - 16px); max-height: calc(100vh - 16px);
+    display: flex; flex-direction: column;
+    background: #c4c4c4; color: #000; border: 2px outset #e0e0e0; box-shadow: 2px 2px 0 #000;
+    font: bold 11px Helvetica, Arial, sans-serif;
+}
+.mo-win[hidden] { display: none; }
+.mo-win .mo-title { cursor: move; user-select: none; touch-action: none; }
+.mo-win .mo-body { padding: 8px 10px; overflow: auto; }
+.mo-btns { display: flex; justify-content: flex-end; gap: 10px; padding: 6px 10px 8px; border-top: 1px solid #8c8c8c; }
+.mo-btn {
+    background: #c4c4c4; color: #000; border: 2px outset #eee; padding: 2px 12px; cursor: pointer;
+    font: bold 11px Helvetica, Arial, sans-serif; text-decoration: none; display: inline-block;
+}
+.mo-btn:active { border-style: inset; }
+.mo-win select, .mo-win input {
+    background: #ebdaae; color: #000; border: 2px inset #e0e0e0; font: bold 11px Helvetica, Arial, sans-serif;
+    padding: 1px 3px;
+}
+.mo-win label { display: flex; gap: 8px; align-items: center; justify-content: space-between; margin: 4px 0; }
+.mo-grp { border: 2px groove #e8e8e8; margin: 0 0 8px; padding: 4px 8px 6px; }
+.mo-grp legend { padding: 0 4px; }
+.mo-foot { font-weight: normal; margin-top: 4px; min-height: 13px; }
+.mo-warn { color: #a00000; }
+.mo-kv { border-collapse: collapse; }
+.mo-kv th { text-align: left; padding: 1px 10px 1px 0; vertical-align: top; white-space: nowrap; }
+.mo-kv td { font-weight: normal; padding: 1px 12px 1px 0; }
+.mo-win .tg-chain { background: #fff; border: 2px inset #e0e0e0; font-weight: normal; }
+#tg-pop { width: 380px; }
+#w-ss { width: 330px; }
+#w-setup { width: 340px; }
+.mo-help { width: 460px; }
+.mo-help .mo-body { font-weight: normal; line-height: 1.35; max-height: 60vh; background: #000; color: #ddd; }
+.mo-help p { margin: 0 0 8px; }
+
+/* Menu bar and the pull-down / pop-up menus. */
+.mo-menubar { display: flex; gap: 2px; padding: 2px 4px; border-bottom: 1px solid #8c8c8c; }
+.mo-mb { padding: 2px 8px; cursor: default; border: 2px solid transparent; }
+.mo-mb.on, .mo-mb:hover { border: 2px outset #eee; }
+.mo-menu {
+    position: fixed; z-index: 200; min-width: 200px; background: #c4c4c4; color: #000;
+    border: 2px outset #e8e8e8; box-shadow: 2px 2px 0 #000; padding: 2px 0;
+    font: bold 11px Helvetica, Arial, sans-serif;
+}
+.mo-menu[hidden] { display: none; }
+.mo-mtitle { padding: 3px 12px; border-bottom: 1px solid #8c8c8c; margin-bottom: 2px; }
+.mo-mi { display: flex; justify-content: space-between; gap: 20px; padding: 3px 12px; cursor: default; }
+.mo-mi:not(.off):hover { background: #0000fc; color: #fff; }
+.mo-mi.off { color: #7e7e7e; }
+.mo-acc { font-weight: normal; }
+
+/* Timeline Setup's timeline buttons. */
+.tg-chips { display: flex; flex-wrap: wrap; gap: 4px; }
+.tg-chip {
+    background: #c4c4c4; color: #000; border: 2px outset #eee; padding: 2px 7px; cursor: pointer;
+    font: bold 11px Helvetica, Arial, sans-serif;
+}
+.tg-chip b { color: #00008b; margin-left: 3px; }
+.tg-chip.on { border-style: inset; background: #a9a9a9; }
+.tg-chip.idle { color: #6b6b6b; }
+
+/* The message line: the Status and Schedule button, the clock, the configuration, the X. */
+.tg-msg { flex: none; align-items: center; }
+.tg-ssbtn {
+    width: 16px; height: 16px; padding: 0; margin-right: -40px; cursor: pointer; align-self: center;
+    background: #00c000; border: 2px outset #7cff7c;
+}
+.tg-ssbtn:active { border-style: inset; }
+.tg-x { font: bold 24px Helvetica, Arial, sans-serif; line-height: 1; }
+.tg-x.yellow { color: #ffff00; }
+.tg-x.red { color: #ff0000; }
+.tg-x11 .tg-wrap { flex: 1; min-height: 0; overflow-x: auto; overflow-y: hidden; }
+.tg-num { cursor: pointer; }
+.tg-num:hover .tg-numbox { fill: #333; }
+.tg-empty { color: #888; }
+/* Inside the workstation the desktop window already carries the X title bar. */
+html.ws-embed .tg-wm { display: none; }
+
+/* Load graphs (TI 6480.10G 2.3.26): black plotting area, green axes, plot-line samples. */
+#w-graph { width: min(860px, calc(100vw - 16px)); }
+.lg-body { display: grid; grid-template-columns: 1fr; gap: 6px; background: #c4c4c4; }
+.lg-body.two { grid-template-columns: 1fr 1fr; }
+.lg-g { background: #000; border: 2px inset #e0e0e0; }
+.lg-head { display: flex; justify-content: space-between; align-items: center; padding: 2px 4px; gap: 6px; }
+.lg-leg { display: flex; flex-wrap: wrap; gap: 6px; }
+.lg-sample { background: #000; color: #ddd; border: 1px solid #444; font: 11px monospace; cursor: pointer; padding: 1px 5px; }
+.lg-sample i { display: inline-block; width: 16px; height: 2px; vertical-align: middle; margin-right: 5px; }
+.lg-lbl { background: #c4c4c4; border: 2px outset #eee; font: bold 11px Helvetica, Arial, sans-serif; padding: 0 6px; cursor: pointer; }
+.lg-cv { display: block; width: 100%; height: 190px; }
+.lg-note { font-weight: normal; margin-right: auto; align-self: center; }
+#w-gsetup { width: min(720px, calc(100vw - 16px)); }
+#w-plot { width: 400px; }
+.lg-step, .lg-row { margin: 4px 0; display: flex; flex-wrap: wrap; align-items: center; gap: 4px 6px; }
+.lg-ind { padding-left: 120px; }
+.lg-r { display: inline-flex; align-items: center; gap: 2px; margin-right: 6px; font-weight: normal; }
+.lg-sp { margin-left: auto; }
+.mo-win input.lg-num { width: 48px; }
+.lg-tab { border-collapse: collapse; width: 100%; font-weight: normal; }
+.lg-tab th, .lg-tab td { border: 1px solid #8c8c8c; padding: 2px 4px; text-align: left; vertical-align: top; }
+.lg-pts { display: flex; flex-wrap: wrap; gap: 2px 4px; max-height: 160px; overflow: auto; }
+.mo-win label input#pc-leg { flex: 1; }
+
+/* Traffic Count, delay report and Airport Configuration Summary (tgui-reports.js) */
+.tc-tab, .acs-tab { border-collapse: collapse; font-weight: normal; background: #fff; border: 2px inset #e0e0e0; }
+.tc-tab th, .tc-tab td { padding: 1px 8px; text-align: right; white-space: pre; }
+.tc-tab tr th:first-child { text-align: left; font-weight: bold; }
+.tc-tab tr:first-child th { border-bottom: 1px solid #8c8c8c; }
+.tc-tab .tc-sum { border-left: 1px solid #8c8c8c; font-weight: bold; }
+.tc-tab .tc-all th, .tc-tab .tc-all td { border-top: 1px solid #8c8c8c; font-weight: bold; }
+.tc-tab .tc-cat th, .tc-tab .tc-cat td { color: #444; }
+.tc-pre { margin: 0; font: 12px monospace; background: #fff; border: 2px inset #e0e0e0; max-height: 60vh; max-width: 80vw; white-space: pre; }
+.acs-tab { display: block; max-height: 60vh; overflow: auto; }
+.acs-tab th, .acs-tab td { padding: 1px 10px 1px 4px; text-align: left; white-space: nowrap; }

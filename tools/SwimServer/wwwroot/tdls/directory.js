@@ -60,6 +60,9 @@ function renderGrid(airports, hrefFor) {
     // Fill any card the curated table above doesn't name — including an airport that changed
     // identifier, which is what left KPBI blank when it became KDJT.
     window.AirportNames?.fill(grid);
+    // The FAA's link state is about now, so it means nothing over a history grid.
+    if (mode === 'live') window.StddsLinks?.apply('TDES', grid, c => c.dataset.icao);
+    else document.getElementById('stddsLinkNote')?.remove();
 }
 
 async function refresh() {
@@ -139,7 +142,7 @@ function setMode(m) {
     const url = new URL(location.href);
     url.searchParams.delete('date');
     if (m === 'history') { url.searchParams.set('mode', 'history'); loadHistory(); }
-    else { url.searchParams.delete('mode'); refresh(); _pollTimer = setInterval(refresh, 5000); }
+    else { url.searchParams.delete('mode'); refresh(); _pollTimer = SwimLive.every(refresh, 5000); }
     history.replaceState(null, '', url);
 }
 document.getElementById('modeToggle').addEventListener('click', e => {
@@ -151,4 +154,4 @@ setMode(mode);
 // Run the prefilled search once the mode is set up (the box is filled above from ?q=).
 if (csInput.value.trim().length >= 3) findCallsign();
 window.idleOnPause = () => { clearInterval(_pollTimer); _pollTimer = null; };
-window.idleOnResume = () => { if (mode === 'live') { refresh(); _pollTimer = setInterval(refresh, 5000); } };
+window.idleOnResume = () => { if (mode === 'live') { refresh(); _pollTimer = SwimLive.every(refresh, 5000); } };

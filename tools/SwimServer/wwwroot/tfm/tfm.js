@@ -1,9 +1,6 @@
 // ── State ────────────────────────────────────────────────────
 let flights = [];
 let selectedFlight = null;
-let detailMap = null;
-let detailRouteLine = null;
-let detailMarkers = [];
 
 // ── Flight polling ───────────────────────────────────────────
 async function refreshFlights() {
@@ -313,13 +310,6 @@ function formatTime(iso) {
     if (!iso) return '';
     return new Date(iso).toISOString().substring(11, 16) + 'Z';
 }
-function timeSince(iso) {
-    const d = new Date(iso);
-    const sec = Math.floor((Date.now() - d.getTime()) / 1000);
-    if (sec < 60) return sec + 's ago';
-    if (sec < 3600) return Math.floor(sec / 60) + 'm ago';
-    return Math.floor(sec / 3600) + 'h ago';
-}
 function fmtAlt(alt) {
     if (!alt) return '';
     return alt >= 18000 ? 'FL' + Math.round(alt / 100) : alt + 'ft';
@@ -342,5 +332,5 @@ function row(label, value, cls) {
 // ── Init ─────────────────────────────────────────────────────
 refreshStats();
 refreshFlights();
-setInterval(refreshStats, 10000);
-setInterval(refreshFlights, 15000);
+SwimLive.every(refreshStats, 10000);
+SwimLive.every(refreshFlights, 15000);

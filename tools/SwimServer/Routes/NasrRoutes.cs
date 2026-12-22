@@ -61,6 +61,69 @@ static class NasrRoutes
         });
 
         // NASR airways — resolved to lat/lon polylines
+        // STARS emergency airport / heliport readout, TI 6191.409 §7.1-7.2 (EmergencyAirports).
+        //   cat=0-4 [&lit=1]: fields meeting the criteria, closest first (§7.2; up to n, within 250 nm)
+        //   cat=any&maxNm=1:  the field nearest a slewed point, if within 1 nm (§7.1)
+        // Each result carries the two readout lines measured from lat/lon (from=lat,lon overrides
+        // the point the bearing and range are measured from, for §7.1's first slew).
+        app.MapGet("/api/stars/emergency", (double lat, double lon, string? cat, int? lit,
+            double? maxNm, int? n, double? fromLat, double? fromLon) =>
+        {
+            var fields = EmergencyFields(ctx);
+            if (fields is null) return Results.Json(new { error = "NASR data not loaded" }, statusCode: 503);
+            bool any = string.Equals(cat, "any", StringComparison.OrdinalIgnoreCase);
+            int c = 4;
+            if (!any && (!int.TryParse(cat, out c) || c < 0 || c > 4))
+                return Results.Json(new { error = "ILL CATEGORY" }, statusCode: 400);
+            IEnumerable<(EmergencyAirports.Field f, double nm)> hits = any
+                ? EmergencyAirports.Within(fields, lat, lon, maxNm ?? 1)
+                : EmergencyAirports.Closest(fields, lat, lon, c, lit == 1, maxNm ?? 250);
+            double fl = fromLat ?? lat, fo = fromLon ?? lon;
+            var results = hits.Take(Math.Clamp(n ?? 20, 1, 100)).Select(x => new
+            {
+                id = x.f.Id, lat = x.f.Lat, lon = x.f.Lon, nm = Math.Round(x.nm, 2),
+                lines = EmergencyAirports.Readout(x.f, fl, fo, c == 0 || x.f.Category == 0),
+            });
+            return Results.Json(new { results }, ctx.JsonOpts);
+        });
+
+        // STARS Hospital list, TI 6191.409 §7.5-7.6: hospital heliports near the facility, closest first.
+        app.MapGet("/api/stars/hospitals", (double lat, double lon, double? maxNm, int? n) =>
+        {
+            var fields = EmergencyFields(ctx);
+            if (fields is null) return Results.Json(new { error = "NASR data not loaded" }, statusCode: 503);
+            var list = EmergencyAirports.Hospitals(fields, lat, lon, Math.Clamp(maxNm ?? 40, 1, 150), Math.Clamp(n ?? 20, 1, 100));
+            return Results.Json(new { hospitals = list }, ctx.JsonOpts);
+        });
+
+        // STARS significant point readout, TI 6191.409 §6.18 (SignificantPoints; NASR stands in for
+        // the adapted points). Either the point nearest lat/lon plus up to five within 1 nm of it
+        // (second slew), or the named point (?id=). Readout measured from fromLat/fromLon.
+        app.MapGet("/api/stars/sigpoint", (double? lat, double? lon, string? id, double fromLat, double fromLon) =>
+        {
+            var nasr = ctx.GetNasr();
+            var pts = SigPoints(ctx);
+            if (nasr is null || pts is null) return Results.Json(new { error = "NASR data not loaded" }, statusCode: 503);
+            List<SignificantPoints.Point> hits;
+            if (!string.IsNullOrWhiteSpace(id))
+            {
+                var want = id.Trim().ToUpperInvariant();
+                var named = pts.Where(p => p.Id == want)
+                    .OrderBy(p => SignificantPoints.Nm(fromLat, fromLon, p.Lat, p.Lon)).FirstOrDefault();
+                hits = named is null ? new() : new() { named };
+            }
+            else if (lat is { } la && lon is { } lo) hits = SignificantPoints.NearestWithNeighbors(pts, la, lo);
+            else return Results.Json(new { error = "FORMAT" }, statusCode: 400);
+            if (hits.Count == 0) return Results.Json(new { error = "FORMAT" }, statusCode: 404);
+            var mv = SignificantPoints.MagVarNear(nasr.AirportInfo.Values, fromLat, fromLon);
+            var results = hits.Select(p => new
+            {
+                id = p.Id, lat = p.Lat, lon = p.Lon,
+                lines = SignificantPoints.Readout(p, fromLat, fromLon, mv),
+            });
+            return Results.Json(new { results }, ctx.JsonOpts);
+        });
+
         app.MapGet("/api/nasr/airways", (string? type) =>
         {
             var nasr = ctx.GetNasr();
@@ -203,11 +266,72 @@ static class NasrRoutes
             return Results.Json(nasr.AirportOverlay, ctx.JsonOpts);
         });
 
+        // One airport's runways for the TSD's Runway Layout (TSD-C RM 9.6 p. 5-38): name, site type,
+        // city, reference point, and each runway with its surface and both thresholds.
+        app.MapGet("/api/nasr/runways/{id}", (string id) =>
+        {
+            var nasr = ctx.GetNasr();
+            if (nasr is null) return Results.Json(new { error = "NASR data not loaded" }, statusCode: 503);
+            var info = AirportOpsRoutes.Lookup(nasr, (id ?? "").Trim().ToUpperInvariant());
+            if (info is null) return Results.Json(new { error = "NOT FOUND" }, statusCode: 404);
+            var rwys = nasr.Runways.TryGetValue(info.Lid, out var r) ? r : new List<RunwayDef>();
+            return Results.Json(new
+            {
+                lid = info.Lid, icao = info.Icao, name = info.Name, city = info.City, state = info.State,
+                siteType = info.SiteType, lat = info.Lat, lon = info.Lon,
+                runways = rwys.Select(w => new
+                {
+                    id = w.Id, lenFt = w.LenFt, widthFt = w.WidthFt, surface = w.Surface,
+                    ends = w.Ends.Where(e => e.Lat is not null && e.Lon is not null)
+                        .Select(e => new { id = e.Id, lat = e.Lat, lon = e.Lon, trueAlign = e.TrueAlign }),
+                }),
+            }, ctx.JsonOpts);
+        });
+
+        // TSD Map Overlays: NAVAIDs by class (H/L/T/O) and fixes by chart (D/A/E), as compact rows
+        // [id, lat, lon, class] since the fix list runs to tens of thousands.
+        app.MapGet("/api/nasr/overlay/{kind}", (string kind) =>
+        {
+            var nasr = ctx.GetNasr();
+            if (nasr is null) return Results.Json(new { error = "NASR data not loaded" }, statusCode: 503);
+            var list = kind switch { "navaids" => nasr.NavaidClasses, "fixes" => nasr.FixClasses, _ => null };
+            if (list is null) return Results.NotFound();
+            return Results.Json(list.Select(p => new object[] { p.Id, Math.Round(p.Lat, 4), Math.Round(p.Lon, 4), p.Cls }), ctx.JsonOpts);
+        });
+
         app.MapGet("/api/nasr/centerlines", () =>
         {
             var nasr = ctx.GetNasr();
             if (nasr is null) return Results.Json(new { error = "NASR data not loaded" }, statusCode: 503);
             return Results.Json(nasr.Centerlines, ctx.JsonOpts);
         });
+    }
+
+    static List<SignificantPoints.Point>? _sigPoints;
+    static string? _sigCycle;
+
+    /// <summary>The significant point table, built once per NASR cycle.</summary>
+    static List<SignificantPoints.Point>? SigPoints(ServerContext ctx)
+    {
+        var nasr = ctx.GetNasr();
+        if (nasr is null) return null;
+        if (_sigPoints is { } s && _sigCycle == nasr.EffectiveDate) return s;
+        var built = SignificantPoints.Build(nasr);
+        _sigCycle = nasr.EffectiveDate;
+        return _sigPoints = built;
+    }
+
+    static List<EmergencyAirports.Field>? _emergency;
+    static string? _emergencyCycle;
+
+    /// <summary>The emergency field table, built once per NASR cycle.</summary>
+    static List<EmergencyAirports.Field>? EmergencyFields(ServerContext ctx)
+    {
+        var nasr = ctx.GetNasr();
+        if (nasr is null) return null;
+        if (_emergency is { } e && _emergencyCycle == nasr.EffectiveDate) return e;
+        var built = EmergencyAirports.Build(nasr.AirportInfo.Values, nasr.Runways, nasr.Unicom);
+        _emergencyCycle = nasr.EffectiveDate;
+        return _emergency = built;
     }
 }

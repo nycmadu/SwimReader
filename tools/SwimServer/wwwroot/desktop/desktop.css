@@ -1,0 +1,159 @@
+/* The home page desktop. Panels, menus, the X window frame and the Firefox chrome come from
+   /tfmws/ws.css (the TMU workstation); this file adds desktop launchers, the panel's user
+   indicator, desktop dialogs and the login screen. */
+.pwho { align-self: center; padding: 0 10px; border-right: 1px solid #c9c5bf; color: #333; }
+
+/* GNOME 2 desktop launchers: a 48px icon over a white label with a dark shadow */
+.icons { position: absolute; left: 10px; top: 10px; bottom: 10px; display: flex; flex-direction: column; flex-wrap: wrap; align-content: flex-start; gap: 4px 10px; }
+.icons.right { left: auto; right: 10px; flex-wrap: wrap-reverse; align-content: flex-start; }
+.icons .icol { flex-basis: 100%; width: 0; }
+.dicon { width: 92px; display: flex; flex-direction: column; align-items: center; gap: 4px; padding: 4px 2px; border: 1px solid transparent; border-radius: 3px; cursor: default; outline: none; }
+.dicon.sel { background: rgba(134,171,217,.45); border-color: rgba(255,255,255,.5); }
+.dicon .lbl { color: #fff; text-align: center; font: 12px 'DejaVu Sans', Verdana, sans-serif; text-shadow: 1px 1px 2px #000, 0 0 3px #000; line-height: 1.2; }
+.dicon .img { width: 48px; height: 40px; position: relative; border-radius: 2px; box-shadow: 1px 2px 3px rgba(0,0,0,.5); }
+.img.scope { background: #000; border: 3px solid #b9b9b4; border-bottom-width: 7px; }
+.img.scope::after { content: ''; position: absolute; left: 9px; top: 6px; width: 20px; height: 14px; border: 2px solid #5f5; border-radius: 50%; }
+.img.scope.eram::after { border-color: #cc4; }
+.img.scope.asdex::after { border-color: #9cf; border-radius: 2px; width: 22px; height: 6px; top: 10px; }
+.img.tool { background: linear-gradient(#ccc 0 6px, #fff 6px); border: 1px solid #777; }
+.img.tool::after { content: ''; position: absolute; left: 5px; right: 5px; top: 10px; bottom: 5px; background: repeating-linear-gradient(#36c 0 2px, transparent 2px 6px); }
+.img.wsicon { background: #2b4e78; border: 1px solid #ddd; }
+.img.wsicon::before { content: ''; position: absolute; left: 0; right: 0; top: 0; height: 5px; background: #edeceb; }
+.img.wsicon::after { content: ''; position: absolute; left: 8px; top: 11px; width: 26px; height: 18px; background: #000; border: 2px solid #4c8ccc; border-top-width: 4px; }
+.img.web { width: 40px; border-radius: 50%; background: radial-gradient(circle at 35% 30%, #cfe6ff, #3a78c8 55%, #1d4f8f); }
+.img.web::after { content: ''; position: absolute; left: 6px; right: 6px; top: 50%; height: 2px; background: rgba(255,255,255,.6); box-shadow: 0 -9px 0 rgba(255,255,255,.4), 0 9px 0 rgba(255,255,255,.4); }
+
+/* Research pages: a report sheet with a bar chart */
+.img.doc { width: 36px; background: #fff; border: 1px solid #888; border-radius: 1px; }
+.img.doc::before { content: ''; position: absolute; right: -1px; top: -1px; border: 6px solid; border-color: #6a8fbf #6a8fbf #dbe6f3 #dbe6f3; }
+.img.doc::after { content: ''; position: absolute; left: 6px; right: 7px; bottom: 6px; height: 22px;
+    background: linear-gradient(90deg, #3a78c8 0 5px, transparent 5px 8px, #d9822b 8px 13px, transparent 13px 16px, #4f9a3a 16px 21px, transparent 21px) bottom / 100% 100% no-repeat;
+    clip-path: polygon(0 40%, 5px 40%, 5px 100%, 8px 100%, 8px 10%, 13px 10%, 13px 100%, 16px 100%, 16px 60%, 21px 60%, 21px 100%, 0 100%); }
+
+/* A folder (GNOME 2 manila folder) and its file-manager window */
+.img.folder { width: 46px; height: 34px; margin-top: 6px; border-radius: 2px 3px 3px 3px; background: linear-gradient(#f3d58f, #d9a940); border: 1px solid #9a7426; }
+.img.folder::before { content: ''; position: absolute; left: -1px; top: -6px; width: 18px; height: 6px; background: #e8c272; border: 1px solid #9a7426; border-bottom: 0; border-radius: 3px 3px 0 0; }
+.xw.fm .xbody { display: flex; flex-direction: column; background: #edeceb; }
+.fmloc { padding: 4px 6px; border-bottom: 1px solid #b2aea8; font: 12px 'DejaVu Sans', Verdana, sans-serif; }
+.fmcrumb { display: inline-block; padding: 2px 10px; border: 1px solid #8f8a84; border-radius: 3px; background: linear-gradient(#fff, #e4e2df); font-weight: bold; }
+.fmview { flex: 1; overflow: auto; background: #fff; border: 1px solid #b2aea8; margin: 4px; display: flex; flex-wrap: wrap; align-content: flex-start; gap: 6px; padding: 8px; }
+.fmview .dicon .lbl { color: #000; text-shadow: none; }
+.fmview .dicon.sel { background: #86abd9; border-color: #5a85bd; }
+.fmview .dicon.sel .lbl { color: #fff; }
+.fmstat { padding: 2px 8px 4px; color: #555; font: 11px 'DejaVu Sans', Verdana, sans-serif; }
+
+/* Desktop dialogs: the GTK dialog body from ws.css inside an X frame */
+.xw.dlg .xbody { background: #edeceb; border-color: #b2aea8; }
+.gdlg.about { gap: 8px; }
+.gdlg .abig { font-size: 20px; font-weight: bold; color: #2b4e78; }
+.gdlg .abuild { font-family: 'DejaVu Sans Mono', Consolas, monospace; color: #555; }
+.gdlg .abuild.op { color: #1a6d1a; }
+.gdlg .warn, .login .warn { color: #a01010; }
+
+/* ── Login screen (an original GDM-style greeter, no vendor marks) ─────── */
+.login { position: fixed; inset: 0; z-index: 300000; display: flex; flex-direction: column; align-items: center; justify-content: center;
+    background: radial-gradient(ellipse at 50% 40%, #4a73a3, #1f3a5c 70%); font: 12px 'DejaVu Sans', Verdana, sans-serif; color: #000; }
+.login[hidden] { display: none; }
+.lpanel { position: absolute; top: 0; left: 0; right: 0; height: 25px; display: flex; align-items: center; padding: 0 10px; gap: 10px;
+    background: linear-gradient(#f7f6f5, #edeceb 60%, #e2e0dd); border-bottom: 1px solid #b2aea8; font-weight: bold; }
+.lpanel .pfill { flex: 1; }
+.lbox { width: 400px; background: #edeceb; border: 1px solid #8f8a84; border-radius: 6px; box-shadow: 0 4px 18px rgba(0,0,0,.5); padding: 16px 18px 14px; }
+.lhead { font-size: 16px; font-weight: bold; margin-bottom: 12px; color: #2b2b2b; }
+.lusers { display: flex; flex-direction: column; gap: 4px; background: #fff; border: 1px solid #b2aea8; padding: 4px; }
+.lusers[hidden], .lform[hidden] { display: none; }
+.luser { display: flex; align-items: center; gap: 12px; text-align: left; padding: 6px 8px; border: 1px solid transparent; border-radius: 3px; background: none; font: inherit; cursor: default; }
+.luser:hover, .luser:focus { background: #86abd9; color: #fff; border-color: #6d8fbb; outline: none; }
+.luser small { opacity: .8; }
+.face { width: 40px; height: 40px; flex: none; border: 1px solid #8f8a84; border-radius: 3px; background: linear-gradient(#dfe7f1, #b9c8dc); position: relative; overflow: hidden; }
+.face::before { content: ''; position: absolute; left: 13px; top: 7px; width: 14px; height: 14px; border-radius: 50%; background: #5d7fa8; }
+.face::after { content: ''; position: absolute; left: 7px; top: 24px; width: 26px; height: 22px; border-radius: 13px 13px 0 0; background: #5d7fa8; }
+.face.other { background: linear-gradient(#eee, #ccc); }
+.face.other::before, .face.other::after { background: #777; }
+.lform { display: flex; flex-direction: column; gap: 9px; }
+.lform label { display: flex; align-items: center; gap: 8px; }
+.lform label input { flex: 1; font: inherit; padding: 3px 5px; border: 1px solid #7f9db9; user-select: text; }
+.lform .lmsg { min-height: 15px; color: #a01010; }
+.lbtns { display: flex; justify-content: flex-end; gap: 6px; }
+.lbtns button { font: inherit; min-width: 80px; padding: 3px 10px; border: 1px solid #8f8a84; border-radius: 3px; background: linear-gradient(#fdfdfc, #e1dfdb); cursor: default; }
+.lfoot { position: absolute; bottom: 14px; left: 0; right: 0; text-align: center; color: #e8eef6; font-size: 11px; line-height: 1.6; text-shadow: 0 1px 2px #000; }
+.lfoot .warn { color: #ffb0b0; }
+#lbuild { font-family: 'DejaVu Sans Mono', Consolas, monospace; }
+
+/* Firefox window: Open in New Tab, after the location bar */
+.ffn button.ft { width: auto; padding: 0 8px; white-space: nowrap; color: #000; font: 12px 'DejaVu Sans', Verdana, sans-serif;
+    border-color: #8f8a84; background: linear-gradient(#fdfdfc, #e1dfdb); }
+.ffn button.ft:hover { background: linear-gradient(#fff, #ecebe8); }
+
+/* The standing disclaimer, centered on the top panel of the desktop and the login screen (user, 12-21) */
+.pnfo { position: absolute; left: 50%; top: 50%; transform: translate(-50%, -50%); color: #c00000; font: bold 12px 'DejaVu Sans', Verdana, sans-serif;
+    letter-spacing: 1px; white-space: nowrap; pointer-events: none; }
+
+/* ── Dark theme (System > Dark Theme; html.gtk-dark from shared/gtk.js) ──────────────────────
+   The same GNOME 2 layout in a dark Clearlooks palette. ws.css stays the TMU workstation's own
+   light look; these overrides exist only on the home desktop. */
+html.gtk-dark {
+    --gnome: #3a3a38; --gnome-edge: #1e1e1d; --gnome-dark: #151514; --sel: #3d6aa5;
+    --frame: #3a3a38; --frame-hi: #4c4c4a; --frame-lo: #1e1e1d;
+}
+html.gtk-dark body { background: #16263a; color: #eeeeec; }
+html.gtk-dark .panel { background: linear-gradient(#4a4846, var(--gnome) 60%, #333331); }
+html.gtk-dark .pmenu, html.gtk-dark .task { color: #eeeeec; }
+html.gtk-dark .pmenu:hover, html.gtk-dark .pmenu.open { border-color: #5a85bd; }
+html.gtk-dark .pshow:hover { background-color: #555; }
+html.gtk-dark .task { background: linear-gradient(#4c4a48, #3e3c3a); }
+html.gtk-dark .task.active { background: linear-gradient(#2e2d2c, #3a3937); }
+html.gtk-dark .task.min { color: #9a9a96; }
+html.gtk-dark .pwho { color: #cfcfca; border-right-color: #1e1e1d; }
+html.gtk-dark .pnfo { color: #ff6b6b; }
+html.gtk-dark .gmenu { background: #2f2f2e; color: #eeeeec; }
+html.gtk-dark .gmenu .gi.dis { color: #6a6a66; }
+html.gtk-dark .gmenu .gsep { background: #1e1e1d; }
+html.gtk-dark .gmenu .ghead { color: #a8a8a2; }
+html.gtk-dark .xt button { color: #eeeeec; }
+html.gtk-dark .xt button:hover { background: #555; }
+html.gtk-dark .xbar { background: linear-gradient(#24476e 0, #24476e 1px, #3a6aa0 2px, #335f93 50%, #2f5a8c 85%, #1c3a5c 100%); border-top-color: #4a5a6a; }
+html.gtk-dark .xw:not(.focus) .xbar { background: linear-gradient(#4a4a48, #555553 30%, #4c4c4a); border-top-color: #5c5c5a; color: #aaa; }
+html.gtk-dark .xbody { border-color: #151514; }
+html.gtk-dark .xw.browser .xbody, html.gtk-dark .xw.dlg .xbody { background: var(--gnome); border-color: #151514; }
+html.gtk-dark .xw.browser .xbody iframe { background: #262626; }
+html.gtk-dark .ffm, html.gtk-dark .ffs { color: #eeeeec; }
+html.gtk-dark .ffn { background: linear-gradient(#484644, #3c3a38); }
+html.gtk-dark .ffn button { color: #8db4e8; }
+html.gtk-dark .ffn button:hover:not(:disabled) { background: #555; }
+html.gtk-dark .ffn button:disabled { color: #5c5a57; }
+html.gtk-dark .ffn input, html.gtk-dark .gdlg input, html.gtk-dark .lform label input { background: #262626; color: #eeeeec; border-color: #4d6a8c; }
+html.gtk-dark .ffn button.ft, html.gtk-dark .gdlg button, html.gtk-dark .lbtns button {
+    color: #eeeeec; border-color: #151514; background: linear-gradient(#5a5856, #464442); }
+html.gtk-dark .ffn button.ft:hover, html.gtk-dark .gdlg button:hover, html.gtk-dark .lbtns button:hover { background: linear-gradient(#64625f, #504e4b); }
+html.gtk-dark .gdlg { color: #eeeeec; }
+html.gtk-dark .gdlg .note, html.gtk-dark .gdlg .abuild { color: #b8b8b2; }
+html.gtk-dark .gdlg .abig { color: #8db4e8; }
+html.gtk-dark .gdlg .abuild.op { color: #7fd07f; }
+html.gtk-dark .gdlg .warn, html.gtk-dark .lform .lmsg { color: #ff7b7b; }
+html.gtk-dark .wsload { color: #eeeeec; }
+html.gtk-dark .wsload a { color: #8db4e8; }
+html.gtk-dark .login { background: radial-gradient(ellipse at 50% 40%, #2a4363, #0f1c2c 70%); color: #eeeeec; }
+html.gtk-dark .lpanel { background: linear-gradient(#4a4846, #3a3a38 60%, #333331); border-bottom-color: #1e1e1d; }
+html.gtk-dark .lbox { background: #3a3a38; border-color: #151514; }
+html.gtk-dark .lhead { color: #eeeeec; }
+html.gtk-dark .lusers { background: #262626; border-color: #1e1e1d; }
+html.gtk-dark .luser { color: #eeeeec; }
+
+/* GTK check menu item (System > Dark Theme) */
+.gmenu .gi .gck { display: inline-block; width: 12px; margin-left: -2px; }
+.pwho.link { cursor: pointer; }
+.pwho.link:hover { text-decoration: underline; }
+html.gtk-dark .xw.fm .xbody { background: var(--gnome); }
+html.gtk-dark .fmloc { border-bottom-color: #151514; color: #eeeeec; }
+html.gtk-dark .fmcrumb { background: linear-gradient(#55534f, #44423f); border-color: #1e1e1d; color: #eeeeec; }
+html.gtk-dark .fmview { background: #262626; border-color: #151514; }
+html.gtk-dark .fmview .dicon .lbl { color: #eeeeec; }
+html.gtk-dark .fmstat { color: #a8a8a2; }
+
+/* Every window on this desktop holds a GTK page (the scopes open in tabs), so while a page
+   loads its window shows the GTK window color with a busy note, never ws.css's black scope
+   background (user 12-21: the pickers and Server Monitor looked like a black screen). */
+.xw .xbody { background: var(--g-bg); }
+.xw .xbody iframe { background: var(--g-bg); }
+.xw .xbody.loading { background: var(--g-bg) url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='160' height='20'%3E%3Ctext x='80' y='14' font-family='DejaVu Sans,Verdana,sans-serif' font-size='12' fill='%23777' text-anchor='middle'%3ELoading...%3C/text%3E%3C/svg%3E") center / 160px 20px no-repeat; }
+.xw .xbody.loading iframe { background: transparent; }

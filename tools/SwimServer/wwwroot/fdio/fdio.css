@@ -1,0 +1,198 @@
+/* FDIO strip printer, strip bays and CRT. The strips follow the FAA forms; the desk around them is ours. */
+* { box-sizing: border-box; }
+/* vFSP's strip font, not in the repo (see fonts/README.md); falls back to Consolas. */
+@font-face { font-family: "FdioStrip"; src: url("/fdio/fonts/strip.ttf") format("truetype"); font-weight: 100 900; font-display: swap; }
+html, body { margin: 0; height: 100%; background: #2b2d2f; color: #ddd; font: 13px/1.3 "Segoe UI", Arial, sans-serif; }
+button { font: inherit; font-size: 12px; background: #4a4d50; color: #eee; border: 1px solid #6a6d70; border-radius: 3px; padding: 3px 9px; cursor: pointer; }
+button:hover { background: #5a5d60; }
+
+.bar { display: flex; align-items: center; gap: 12px; padding: 6px 12px; background: #1d1f21; border-bottom: 1px solid #444; }
+.bar .ttl { font-weight: 700; letter-spacing: 2px; color: #fff; }
+.bar .pos { color: #b8c9b0; font-family: "Courier New", monospace; }
+.bar .clock { font-family: "Courier New", monospace; font-size: 16px; color: #fff; }
+.bar .sp { flex: 1; }
+.bar .pending { color: #9aa; font-size: 12px; }
+.bar .home { color: #aaa; text-decoration: none; font-size: 12px; }
+
+.desk { display: grid; grid-template-columns: calc(var(--sw) + 50px) 1fr; grid-template-rows: 1fr 210px; gap: 10px; padding: 10px; height: calc(100% - 38px); }
+.printer { grid-row: 1 / span 2; display: flex; flex-direction: column; background: #d6d3cb; border-radius: 6px; padding: 8px 12px; color: #222; min-height: 0; }
+.phead { display: flex; justify-content: space-between; align-items: center; }
+.plabel { font-weight: 700; letter-spacing: 1px; font-size: 12px; }
+.pstat { font-size: 11px; padding: 1px 6px; border-radius: 3px; background: #777; color: #fff; }
+.pstat.on { background: #2f7d32; }
+.pbtns { display: flex; gap: 6px; margin: 6px 0; }
+.pbtns button { background: #bdb9ae; color: #222; border-color: #8c897f; }
+.psize { display: flex; align-items: center; gap: 4px; font-size: 12px; color: #ccc; }
+.psize::before { content: "STRIP SIZE"; font-size: 11px; color: #9aa; margin-right: 2px; }
+.psize button { min-width: 26px; }
+.psize span { width: 40px; text-align: center; }
+.slot { height: 10px; background: #141414; border-radius: 3px; margin: 2px 0 6px; box-shadow: inset 0 2px 3px #000; }
+.tray { flex: 1; overflow-y: auto; min-height: 0; padding: 2px 4px; }
+.phint, .bhint { font-size: 11px; color: #666; padding-top: 4px; }
+.bhint { color: #999; }
+.tray .strip { cursor: pointer; margin: 3px 3px 9px; }
+.tray .strip.fresh { animation: feed 0.9s ease-out; }
+@keyframes feed { from { transform: translateY(-24px); opacity: 0.2; } to { transform: none; opacity: 1; } }
+
+.bays { min-width: 0; min-height: 0; display: flex; flex-direction: column; }
+.bayrow { flex: 1; display: flex; flex-direction: row; gap: 8px; min-height: 0; overflow-x: auto; }
+.bay { flex: 1 1 0; min-width: calc(var(--sw) + 30px); display: flex; flex-direction: column; background: #000; border: 1px solid #333; border-radius: 4px; min-height: 0; }
+.bay .bh { background: #808080; color: #fff; font: 14px "Segoe UI", Arial, sans-serif; padding: 5px 8px; text-align: center; border-bottom: 1px solid #222; }
+.bay .bl { flex: 1; overflow-y: auto; padding: 6px; min-height: 0; }
+.bay .holder { background: #b9bdcf; padding: 3px; margin-bottom: 2px; width: fit-content; }
+.bay .holder.sel { outline: 2px solid #ffd54a; }
+.bay .holder.over { border-top: 3px solid #ffd54a; }
+.bay .empty { color: #888; font-size: 12px; text-align: center; padding: 20px; }
+
+/* ── Strips: 8 in by 1 in (user's spec). --sw is the strip width, set from the STRIP SIZE control;
+   768px is 8 in at CSS's 96 px per inch. Everything inside scales with it: block positions are
+   percentages, type is a share of the strip height, the barcode unit is --u. ── */
+:root { --sw: 768px; }
+.strip { --u: calc(var(--sw) / 640); position: relative; width: var(--sw); height: calc(var(--sw) / 8); overflow: hidden; color: #111; user-select: none; }
+.strip .b { position: absolute; white-space: pre; line-height: 1; }
+.strip .ln { position: absolute; background: currentColor; }
+.strip .n { position: absolute; font: 0.8em "Comic Sans MS", "Segoe Print", cursive; color: #1b3fa0; white-space: nowrap; }
+
+/* En route: ERAM flight strip printer, thermal paper, the printer draws its own lines (TI 6110.100 Fig 1-20). */
+.strip.enr { background: #f5f4ee; font: 700 calc(var(--sw) * 0.0156) Consolas, Menlo, "DejaVu Sans Mono", "Courier New", monospace; color: #151515; }
+.strip.enr .ln { color: #222; }
+.strip.enr .aid { font-size: 1.09em; background: #151515; color: #f5f4ee; padding: 1px 3px; }
+.strip.enr .route { white-space: normal; line-height: 1.12; word-spacing: 1px; }
+.strip.enr .arrow { font-size: 1.09em; }
+
+/* Terminal: laid out and styled after vNAS vStrips: off-white strip, thin dark rules, a bold
+   condensed monospace with slashed zeros, a handwritten pen. */
+.strip.term { background: #f4f5ef; font: 700 calc(var(--sw) * 0.0205) "FdioStrip", Consolas, Menlo, "DejaVu Sans Mono", "Courier New", monospace; color: #111; }
+.strip.term .ln { color: #555; }
+.strip.term .rev { font-size: 0.57em; }
+.strip.term .sm { font-size: 0.71em; margin-top: 0.15em; }
+.strip.term .bc { position: absolute; top: 69%; height: 23%; }
+.strip.term .n, .strip.blank.term .n { font: 300 1em "Shantell Sans", "Ink Free", "Segoe Print", "Bradley Hand", cursive; color: #333; }
+/* GREEN STRIP PAPER (POSITION): the pale green stock of the FDIO test strip (S4) and of some
+   strips in S13, for terminal, advisory and blank terminal strips. En route thermal paper stays white. */
+body.green .strip.term, body.green .strip.adv, body.green .strip.blank.plain { background: #dfeedd; }
+.tray .strip.term, .tray .strip.adv { box-shadow: 0 0 0 3px #b9bdcf; }
+
+.strip.blank.term .ln, .strip.blank.plain .ln { display: none; }
+.strip.blank.plain { background: #f5f4ee; }
+.strip.test { background: #dfeedd; font: calc(var(--sw) * 0.0142) "OCR B", "Lucida Console", "Courier New", monospace; }
+.strip.test .red { background: #b3261e; color: #fff; padding: 0 2px; }
+.strip.test .rtxt { color: #b3261e; }
+.strip.diag { background: #f5f4ee; font: 700 calc(var(--sw) * 0.0142) Consolas, "Courier New", monospace; }
+
+/* Advisory strip: same size and paper as a flight strip, message typed across it, no format lines. */
+.strip.adv { background: #f4f5ef; font: 700 calc(var(--sw) * 0.0205) "FdioStrip", Consolas, Menlo, "DejaVu Sans Mono", "Courier New", monospace; color: #111; }
+
+/* ── CRT (look approximated: green phosphor) ─────────────────────────────────────────────── */
+.crt { position: relative; border-bottom-width: 30px !important; cursor: text; display: flex; flex-direction: column; background: #050805; border: 10px solid #2e2f2b; border-radius: 10px; box-shadow: inset 0 0 30px #000; min-height: 0; }
+.crtout { flex: 1; overflow-y: auto; padding: 6px 10px; font: 15px/1.25 "Courier New", monospace; color: #4dff6a; text-shadow: 0 0 4px #1aa83a; white-space: pre-wrap; text-transform: uppercase; }
+.crtout .ok { color: #4dff6a; }
+.crtout .rj { color: #b9ff6e; }
+.crtin { display: flex; align-items: center; padding: 4px 10px 8px; font: 15px "Courier New", monospace; color: #4dff6a; }
+/* The soft keys sit on the bezel under the screen, not on it. */
+.crtkeys { position: absolute; right: 0; bottom: -26px; display: flex; gap: 6px; }
+.crtkeys button { font: 10px/1 Arial, sans-serif; padding: 4px 8px; background: #e8e4d8; color: #222; border: 1px solid #9a9688; border-radius: 3px; cursor: pointer; }
+.crtin .prompt { margin-right: 6px; text-shadow: 0 0 4px #1aa83a; }
+.crtin input { flex: 1; background: transparent; border: 0; outline: 0; color: #4dff6a; caret-color: #4dff6a; font: inherit; text-transform: uppercase; text-shadow: 0 0 4px #1aa83a; }
+
+/* ── Setup and in-block notes ─────────────────────────────────────────────────────────────── */
+.setup { position: fixed; inset: 0; background: rgba(0, 0, 0, 0.55); display: flex; align-items: center; justify-content: center; z-index: 20; }
+.setup[hidden], .note[hidden] { display: none; }
+.setup form { background: #d6d3cb; color: #222; padding: 16px 20px; border-radius: 6px; width: 480px; display: flex; flex-direction: column; gap: 6px; }
+.setup .st { font-weight: 700; letter-spacing: 1px; }
+.setup .grp { display: grid; grid-template-columns: 1fr 1fr; gap: 4px 10px; margin: 0 0 6px 22px; }
+.setup input[type=number] { width: 56px; }
+.setup .sn { font-size: 11px; color: #555; }
+.setup .sbtn { display: flex; gap: 8px; justify-content: flex-end; }
+.note { position: fixed; z-index: 30; }
+.note input { font: 12px "Courier New", monospace; width: 150px; border: 1px solid #1b3fa0; }
+
+/* Stow handle (ours, owner's request 2026-12-21): the printer slides off to the left edge and a
+   pull-out handle stays, with a count of strips waiting in the tray. Wide layout only; the
+   stacked and one-bay layouts have no side column to stow. */
+.desk { transition: grid-template-columns 180ms ease; }
+.printer { position: relative; padding-right: 26px; }
+.phandle { display: none; position: absolute; top: 0; right: 0; bottom: 0; width: 18px; padding: 0; border: 0; border-left: 1px solid #b0ada4; border-radius: 0 6px 6px 0;
+  background: #c4c1b8; color: #444; cursor: ew-resize; flex-direction: column; align-items: center; justify-content: center; gap: 8px; touch-action: none; }
+.phandle:hover { background: #b5b2a8; }
+.phandle .pharr { font-size: 10px; }
+.phandle .phtxt { display: none; writing-mode: vertical-rl; transform: rotate(180deg); font-size: 11px; font-weight: 700; letter-spacing: 2px; }
+.phandle .phn { font-size: 11px; font-weight: 700; background: #2f7d32; color: #fff; border-radius: 8px; padding: 1px 5px; }
+.phandle .phn:empty { display: none; }
+.phandle.fresh { animation: phflash 0.9s ease-out; }
+@keyframes phflash { from { background: #e8d98a; } to { background: #c4c1b8; } }
+@media (min-width: 1501px) {
+  body:not(.one) .phandle { display: flex; }
+  body.stowed:not(.one) .desk { grid-template-columns: 30px 1fr; }
+  body.stowed:not(.one) .printer { padding: 0; overflow: hidden; }
+  body.stowed:not(.one) .printer > :not(.phandle) { display: none; }
+  body.stowed:not(.one) .phandle { width: 100%; border-left: 0; border-radius: 6px; }
+  body.stowed:not(.one) .phandle .phtxt { display: block; }
+  body.stowed:not(.one) .phandle .pharr { transform: rotate(180deg); }
+}
+
+@media (max-width: 1500px) {
+  .desk { grid-template-columns: 1fr; grid-template-rows: auto 1fr 200px; height: auto; }
+  .printer { grid-row: auto; max-height: 420px; }
+  .bays { min-height: 420px; }
+}
+
+/* iOS Safari zooms the page when a text field under 16px takes focus. */
+@media (pointer: coarse) { .crtin input { font-size: 16px; } }
+
+/* Done or superseded strips: the 7110.65 2-3-1 deletion "X", corner to corner, in pencil. */
+.strip .xo { position: absolute; inset: 4% 1%; pointer-events: none; opacity: 0.85;
+  background:
+    linear-gradient(to top right, transparent calc(50% - 1.2px), #2b2b2b calc(50% - 1.2px), #2b2b2b calc(50% + 1.2px), transparent calc(50% + 1.2px)),
+    linear-gradient(to bottom right, transparent calc(50% - 1.2px), #2b2b2b calc(50% - 1.2px), #2b2b2b calc(50% + 1.2px), transparent calc(50% + 1.2px)); }
+.bhint { display: flex; align-items: center; gap: 8px; }
+.bhint button { flex: none; }
+
+/* ── Strip handling: menu, drag ghost, trash (ours, ledger D24-D25) ─────────────────────────── */
+.strip { -webkit-touch-callout: none; -webkit-user-select: none; }
+.ghost { position: fixed; z-index: 40; pointer-events: none; opacity: 0.88; box-shadow: 0 8px 22px rgba(0, 0, 0, 0.6); transform: rotate(-1deg); }
+.strip.lifted { opacity: 0.3; }
+.strip.held { outline: 3px solid #ffd54a; }
+body.dragging, body.dragging * { cursor: grabbing !important; }
+.bay .bl.over { background: #10161c; }
+.smenu { position: fixed; z-index: 35; min-width: 190px; background: #d6d3cb; color: #222; border: 1px solid #8c897f; border-radius: 4px; box-shadow: 0 6px 18px rgba(0, 0, 0, 0.55); padding: 3px 0; display: flex; flex-direction: column; }
+.smenu[hidden] { display: none; }
+.smenu .mh { font: 700 11px "Courier New", monospace; color: #555; padding: 3px 12px 4px; border-bottom: 1px solid #b9b5aa; }
+.smenu button { background: none; border: 0; border-radius: 0; color: #222; text-align: left; padding: 6px 12px; font-size: 13px; }
+.smenu button:hover { background: #bdb9ae; }
+.smenu button.del { color: #a4161a; border-top: 1px solid #b9b5aa; }
+.trash { position: relative; z-index: 15; display: flex; align-items: center; gap: 6px; height: 30px; padding: 0 10px; background: #3a3c3f; color: #ccc; border: 1px solid #66696d; border-radius: 16px; transform-origin: 100% 50%; transform: scale(calc(1 + var(--near, 0) * 0.6)); transition: transform 80ms linear, background 80ms; }
+.trash svg { width: 20px; height: 20px; }
+.trash span { display: none; font-size: 11px; letter-spacing: 1px; }
+.trash.hint span, body.dragging .trash span { display: inline; }
+body.dragging .trash { background: #5a2a2a; border-color: #b04040; color: #fff; }
+.trash.over { background: #b3261e !important; transform: scale(1.7); }
+.bhint .thint { display: none; }
+@media (pointer: coarse) { .bhint .thint { display: inline; } .bhint .mhint { display: none; } .note input { font-size: 16px; } }
+
+/* ── One panel at a time, full screen (iPad) ──────────────────────────────────────────────── */
+.vtabs { display: none; }
+body.one .vtabs { display: flex; gap: 4px; padding: 6px 10px 0; background: #1d1f21; border-bottom: 1px solid #444; overflow-x: auto; }
+.vtab { flex: none; display: flex; align-items: center; gap: 6px; background: #34373a; border: 1px solid #555; border-bottom: 0; border-radius: 5px 5px 0 0; padding: 8px 16px; font-size: 13px; letter-spacing: 1px; color: #bbb; }
+.vtab.on { background: #808080; color: #fff; }
+.vtab.over { background: #2f6f9f; color: #fff; }
+.vtab .cnt { font-size: 11px; background: #1d1f21; color: #ddd; border-radius: 8px; padding: 0 6px; }
+body.one .desk { display: block; height: calc(100% - 38px - 42px); padding: 8px; }
+body.one .desk > section { display: none; height: 100%; }
+body.one .desk[data-view=printer] > .printer,
+body.one .desk[data-view=bay] > .bays,
+body.one .desk[data-view=crt] > .crt { display: flex; }
+body.one .printer { max-height: none; }
+body.one .bay { display: none; min-width: 0; }
+body.one .bay.on { display: flex; }
+body.one .bay .bh { display: none; }
+body.one .bhint { padding-right: 0; }
+
+/* DELETE ALL on the printer and on each bay header (ours, ledger D18) */
+.bdel { font: 700 10px "Segoe UI", Arial, sans-serif; letter-spacing: .5px; padding: 2px 6px; background: #3a3a3a; color: #eee; border: 1px solid #222; border-radius: 2px; cursor: pointer; }
+.bdel:hover { background: #8a2a2a; }
+.bay .bh { display: flex; align-items: center; justify-content: center; gap: 8px; position: relative; }
+.bay .bh .bdel { position: absolute; right: 6px; }
+body.one .bay .bh { display: flex; justify-content: flex-end; padding: 3px 6px; }
+body.one .bay .bh .bn { display: none; }
+body.one .bay .bh .bdel { position: static; }

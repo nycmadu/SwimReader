@@ -97,6 +97,12 @@ function mainMenu(state, dcb) {
   list.push(btn("CHAR_SIZE", "CHAR\nSIZE", { submenu: "CHARSIZE", active: dcb?.popoutAnchorId === "CHARSIZE" }));  // 80
   list.push(btn("MODE", "MODE\nFSL", { disabled: true }));                               // 80
   list.push(btn("SITE", "SITE", { submenu: "SITE", active: dcb?.popoutAnchorId === "SITE" }));  // 80
+  // TI 6191.409 Table 2-6 has these three on the Main DCB. Grayed ("not defined for this
+  // site", §2.6 rule 12): preferences come from ?profile=, and the SSA and GI text have
+  // no field filters here.
+  list.push(btn("PREF", "PREF", { disabled: true }));                                    // 80
+  list.push(btn("SSA_FILTER", "SSA\nFILTER", { disabled: true, half: true }));        // 40 (stacked as in Fig 2-13)
+  list.push(btn("GI_TEXT_FILTER", "GI TEXT\nFILTER", { disabled: true, half: true }));  // 40
   list.push(btn("SHIFT", "SHIFT", { submenu: "AUX" }));                                  // 80
   return list;
 }
@@ -122,6 +128,16 @@ function auxMenu(state, dcb) {
     btn("PTL_LEN", `PTL\nLNTH\n${p.PTLLength}`),                                           // 80 (RadarWindow.cs:3954)
     btn("PTL_OWN", "PTL OWN", { active: p.PTLOwn, half: true }),                          // 40
     btn("PTL_ALL", "PTL ALL", { active: p.PTLAll, half: true }),                          // 40
+    // Table 2-6 Aux DCB: DWELL and the TPA/ATPA submenu. Grayed: dwell is fixed
+    // (hover highlights), and TPA/ATPA are driven by the *B, *D+ and F 2 ATPA commands.
+    btn("DWELL", "DWELL", { disabled: true, half: true }),                              // 40
+    btn("TPA_ATPA", "TPA/ATPA", { disabled: true, half: true }),                         // 40
+    // Not a real STARS button: CRC makes PDB ground speed a facility setting, so it
+    // lives here as a user toggle. Lit = speed shown in partial data blocks.
+    btn("PDB_SPD", "PDB\nSPD", { active: p.PdbGroundSpeed !== false }),                  // 80
+    // Not a real STARS button: untagged targets with no beacon code are mostly
+    // momentary clutter, so they are hidden unless this is lit.
+    btn("NO_BCN", "NO\nBCN", { active: !!p.ShowNoBeaconTargets }),                       // 80
     btn("SHIFT", "SHIFT", { submenu: "MAIN" }),                                            // 80
   ];
   return list;
@@ -386,10 +402,6 @@ class DCB {
         w = b.narrow ? halfAxis : sizeAxis;
         h = b.half ? halfAxis : sizeAxis;
       }
-      const bg = b.disabled ? DCB_COLOR.DISABLED_BG
-                : b.active   ? DCB_COLOR.ACTIVE_BG
-                             : DCB_COLOR.INACTIVE_BG;
-      const fg = b.disabled ? DCB_COLOR.TEXT_DISABLED : DCB_COLOR.TEXT;
       const fs = (p.CharSize?.DCB ?? 11);
       // DCBButton.Draw (DCBButton.cs:60-130) renders a 3-pixel BEVEL:
       //   inactive (raised):
@@ -498,10 +510,6 @@ class DCB {
         w = b.narrow ? halfAxis : sizeAxis;
         h = b.half   ? halfAxis : sizeAxis;
       }
-      const bg = b.disabled ? DCB_COLOR.DISABLED_BG
-                : b.active   ? DCB_COLOR.ACTIVE_BG
-                             : DCB_COLOR.INACTIVE_BG;
-      const fg = b.disabled ? DCB_COLOR.TEXT_DISABLED : DCB_COLOR.TEXT;
       const fs = (p.CharSize?.DCB ?? 11);
       // Bevel — same as main DCB (DCBButton.cs:60-130).
       const bri = (p.Brightness?.DCB ?? 100) / 100;
@@ -631,6 +639,7 @@ class DCB {
       } else {
         // Select this range button (deselect any brite first)
         this._deselectBrite();
+        this._snapshotAdjust("range");
         this.selectedRange = rangeId;
         this.selectedRangeEl = el;
         this._setupRangeSelection();
@@ -647,6 +656,7 @@ class DCB {
       } else {
         // Select this brightness button (deselect any range first)
         this._deselectRange();
+        this._snapshotAdjust("brite");
         this.selectedBrite = briteId;
         this.selectedBriteEl = el;
         this._setupBriteSelection();
@@ -741,19 +751,24 @@ const el = this._btn(e.target);
     this.emit("numAdjust", el.dataset.id, dir);
   }
 
-  // Esc backs out one level, innermost first (CRC: "click the DONE button or
-  // press Esc to return to the main DCB"): an adjustment in progress, then an
-  // armed PLACE CNTR / PLACE RR, then an open submenu. The old listener existed
-  // only while a brightness/range button was selected, so Esc did nothing in an
-  // open MAPS / BRITE / CHAR SIZE / SITE menu or in place mode. preview.js clears
-  // the preview area on the same keypress.
+  // Esc is CLEAR (TI 6191.409 §2.5, p. 2-12) and backs out one level, innermost first:
+  //   - an adjustment in progress is exited and "the corresponding parameter is returned to the
+  //     value that was in place before adjustment began" (it used to keep the new value);
+  //   - an armed PLACE CNTR / PLACE RR is cancelled;
+  //   - a displayed submenu is removed;
+  //   - with the auxiliary DCB up, "it is replaced by the Main DCB".
+  // Selecting the button again still freezes the new value. preview.js clears the preview area
+  // on the same keypress.
   escape() {
     if (this.selectedBrite || this.selectedRange) {
+      this._restoreAdjust();
       this._deselectBrite(); this._deselectRange();
     } else if (this.placeMode) {
       this.placeMode = null;
     } else if (this.popout) {
       this.popout = null; this.popoutAnchorId = null;
+    } else if (this.active === "AUX") {
+      this.active = "MAIN";
     } else {
       return false;
     }
@@ -768,6 +783,22 @@ const el = this._btn(e.target);
       this.escape();
     };
     document.addEventListener("keydown", this._escapeKeyListener);
+  }
+
+  // The values an adjustment can change, saved when it begins so CLEAR can put them back.
+  _snapshotAdjust(kind) {
+    const p = this.state.prefSet;
+    this._adjustSaved = kind === "range"
+      ? { kind, Range: p.Range, RangeRingSpacing: p.RangeRingSpacing }
+      : { kind, Brightness: Object.assign({}, p.Brightness) };
+  }
+  _restoreAdjust() {
+    const s = this._adjustSaved, p = this.state.prefSet;
+    this._adjustSaved = null;
+    if (!s) return;
+    if (s.kind === "range") { p.Range = s.Range; p.RangeRingSpacing = s.RangeRingSpacing; }
+    else Object.assign(p.Brightness, s.Brightness);
+    this.emit("adjustRestored", s.kind);
   }
 
   _setupBriteSelection() { this._installEscape(); }

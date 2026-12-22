@@ -31,6 +31,17 @@ function applyTheme(t) {
     try { localStorage.setItem(THEME_KEY, t); } catch { }
 }
 function initTheme() {
+    // On the GNOME desktop look (shared/gtk.js) the board follows System > Dark Theme instead:
+    // day under the light theme, night under the dark one, and the button goes away.
+    const g = window.SwimGtk, root = document.documentElement;
+    if (g && root.classList.contains('gtk')) {
+        const sync = () => root.setAttribute('data-theme', g.dark() ? 'night' : 'day');
+        sync();
+        new MutationObserver(sync).observe(root, { attributes: true, attributeFilter: ['class'] });
+        const b = $('themeBtn');
+        if (b) b.hidden = true;
+        return;
+    }
     let t = null;
     try { t = localStorage.getItem(THEME_KEY); } catch { }
     if (t !== 'day' && t !== 'night') {
@@ -153,13 +164,12 @@ async function load(id) {
     // rather than set once, because whether this field has ITWS is only known from the
     // response.
     clearInterval(timer);
-    timer = setInterval(() => load(id), d?.itws?.available ? 20000 : 60000);
+    timer = SwimLive.every(() => load(id), d?.itws?.available ? 20000 : 60000);
 }
 
 // ── formatting helpers ──────────────────────────────────────────────────────
 const esc = (v) => String(v == null ? '' : v)
     .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
-const n0 = (v) => v == null ? null : Math.round(v);
 const fmtInt = (v, suffix = '') => v == null ? '--' : Math.round(v).toLocaleString() + suffix;
 const deg3 = (v) => v == null ? '---' : String(Math.round(v) % 360).padStart(3, '0');
 function ago(iso) {
@@ -244,6 +254,8 @@ function render(d) {
     drawRose(d);
     drawRunways(d);
     $('rwyList').innerHTML = componentsHtml(d);
+    renderRvr(d.rvr);
+    renderDatis(d.datis);
     drawTrend(d.history || []);
 
     const notes = [];
@@ -462,6 +474,76 @@ function componentsHtml(d) {
             </div>
           </div>`;
     }).join('');
+}
+
+// ── runway visual range (STDDS APDS) ────────────────────────────────────────
+// Only airports with RVR sensors publish it, so the panel stays hidden otherwise. The values
+// are in feet; 6000 is the top of the scale. Colors follow the approach minimums a reader
+// checks against: under 2400 is below CAT I without TDZ/centerline lights, under 1200 below
+// CAT II.
+function rvrCell(ft, trend, code) {
+    // A non-numeric value (live: "FF") is shown as sent; its meaning is not documented here.
+    if (ft == null) return code ? `<span class="warn" title="sensor sent ${esc(code)}">${esc(code)}</span>` : '<span class="dim">--</span>';
+    const cls = ft < 1200 ? 'bad' : ft < 2400 ? 'warn' : '';
+    const arrow = trend === '+' ? ' ↑' : trend === '-' ? ' ↓' : '';
+    return `<span class="${cls}">${ft >= 6000 ? '6000+' : ft}${arrow}</span>`;
+}
+
+function renderRvr(rvr) {
+    const rows = rvr?.runways || [];
+    const down = rvr?.link === 'down';
+    $('rvrPanel').hidden = !rows.length && !down;
+    if ($('rvrPanel').hidden) return;
+    const stale = rows.length && rows.every(r => r.stale);
+    $('rvrSrc').textContent = down ? 'FAA LINK DOWN' : stale ? 'STALE' : 'APDS';
+    $('rvrSrc').className = 'src' + (down || stale ? ' warn' : '');
+    if (!rows.length) {
+        $('rvrList').innerHTML = '<div class="dim">The FAA reports this field\'s RVR link as not normal, and no readings are held.</div>';
+        return;
+    }
+    $('rvrList').innerHTML = `<div class="rvr hdr"><span>RWY</span><span>TD</span><span>MID</span><span>RO</span></div>`
+        + rows.map(r => `<div class="rvr${r.stale ? ' stale' : ''}" title="updated ${r.ageSec}s ago">
+            <span class="rid">${esc(r.runway)}</span>
+            ${rvrCell(r.touchdownFt, r.touchdownTrend, r.touchdownCode)}
+            ${rvrCell(r.midpointFt, r.midpointTrend, r.midpointCode)}
+            ${rvrCell(r.rolloutFt, r.rolloutTrend, r.rolloutCode)}
+          </div>`).join('');
+}
+
+// ── D-ATIS (STDDS TDES) ─────────────────────────────────────────────────────
+// The broadcast split into header / weather / runways / NOTAMs by DatisParse (ported from
+// vatflow), so a closure or wind shear advisory stands out instead of sitting in a wall of text.
+function datisHtml(a) {
+    const segs = window.DatisParse ? window.DatisParse.parseAtis(a.text) : [{ kind: 'notam', text: a.text, category: 'general', categoryLabel: '' }];
+    const label = (a.type === 'COMBINED' ? '' : a.type + ' ') + 'INFO ' + (a.letter || '?');
+    const when = a.issuedAt ? new Date(a.issuedAt).toISOString().slice(11, 16).replace(':', '') + 'Z · ' : '';
+    const rows = segs.filter(s => s.kind !== 'header' && s.kind !== 'closing').map(s => s.kind === 'notam'
+        ? `<div class="dseg notam c-${esc(s.category)}"><span class="cat">${esc(s.categoryLabel)}</span>${esc(s.text)}</div>`
+        : `<div class="dseg ${s.kind}"><span class="cat">${s.kind === 'weather' ? 'WX' : 'RWYS'}</span>${esc(s.text)}</div>`).join('');
+    const hist = (a.history || []).length
+        ? `<details class="dhist"><summary>earlier: ${a.history.map(h => esc(h.letter || '?')).join(' ')}</summary>`
+          + a.history.map(h => `<div class="dold"><b>${esc(h.letter || '?')}</b> ${esc(h.text)}</div>`).join('') + '</details>'
+        : '';
+    return `<div class="datis${a.stale ? ' stale' : ''}">
+        <div class="dhead"><b>${esc(label)}</b><span>${when}received ${ago(a.receivedAt)}</span></div>
+        ${rows}
+        <details class="draw"><summary>full text</summary><div>${esc(a.text)}</div></details>
+        ${hist}
+      </div>`;
+}
+
+function renderDatis(list) {
+    list = list || [];
+    $('datisPanel').hidden = !list.length;
+    if (!list.length) return;
+    const stale = list.every(a => a.stale);
+    $('datisSrc').textContent = stale ? 'STALE · TDES' : 'TDES';
+    $('datisSrc').className = 'src' + (stale ? ' warn' : '');
+    // Keep any <details> the reader opened across the 20-60 s refresh.
+    const open = [...$('datisList').querySelectorAll('details[open]')].map(d => d.dataset.k);
+    $('datisList').innerHTML = list.map(datisHtml).join('');
+    $('datisList').querySelectorAll('.datis').forEach((el, i) =>
+        el.querySelectorAll('details').forEach((d, j) => { d.dataset.k = i + ':' + j; if (open.includes(d.dataset.k)) d.open = true; }));
 }
 
 // ── 6-hour trend ────────────────────────────────────────────────────────────

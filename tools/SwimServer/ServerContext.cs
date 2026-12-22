@@ -40,6 +40,11 @@ class ServerContext
     public required TfdmBridge Tfdm { get; init; }
     public required TbfmBridge Tbfm { get; init; }
     public required ItwsBridge Itws { get; init; }
+    /// <summary>APDS runway visual range (STDDS).</summary>
+    public required ApdsRvr Rvr { get; init; }
+    public required DatisStore Datis { get; init; }
+    /// <summary>ISMC: the FAA's own link status per STDDS site.</summary>
+    public required StddsStatus StddsStatus { get; init; }
     public required StarsBridge Stars { get; init; }
     public required ReplayRecorder EramRecorder { get; init; }
     public required ReplayServer ReplayServer { get; init; }
@@ -49,6 +54,17 @@ class ServerContext
     /// position data in <see cref="Airspace"/>.</summary>
     public required VnasAirspace EramAirspace { get; init; }
     public required NexradStations NexradStations { get; init; }
+    /// <summary>Per-flight TBFM/TFMS outcome recorder behind the metering report. Null in tests.</summary>
+    public FlowOutcomeRecorder? Flow { get; init; }
+    /// <summary>Per-flight EDCT outcome recorder behind the compliance report. Null in tests.</summary>
+    public CtlOutcomeRecorder? Ctl { get; init; }
+    /// <summary>Airborne holding, landings and finals load per arrival field. Null in tests.</summary>
+    public ArrivalWatch? Arrivals { get; init; }
+    public PostOpsRecorder? PostOps { get; init; }
+    public FcaHistory? FcaHistory { get; init; }
+    public ArtccBounds? ArtccBounds { get; init; }
+    /// <summary>OurAirports/NASR airport lookup (for an airport's time zone). Null in tests.</summary>
+    public Func<string?, AirportDirectory.Airport?>? FindAirport { get; init; }
 
     /// <summary>
     /// The fused NAS picture (SFDPS + TAIS + ASDE-X as one entity per airplane). Not

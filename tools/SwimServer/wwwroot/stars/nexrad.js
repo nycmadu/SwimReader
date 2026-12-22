@@ -160,18 +160,6 @@
     _lastLiveFetch = ok ? Date.now() : Date.now() - FETCH_INTERVAL_MS + 30000;
   }
 
-  // GeoPoint.FromPoint equivalent — bearing in degrees true, distance NM.
-  // Mirrors GeoPoint.FromPoint(distance, bearing) used by NexradDisplay
-  // (cs:173-176). Simple equirectangular over short ranges.
-  function offsetGeo(lat, lon, distanceNm, bearingDeg) {
-    const θ      = bearingDeg * Math.PI / 180;
-    const dN     = distanceNm * Math.cos(θ);
-    const dE     = distanceNm * Math.sin(θ);
-    const latOut = lat + dN / 60;
-    const cosLat = Math.cos(lat * Math.PI / 180);
-    const lonOut = lon + dE / (60 * cosLat);
-    return { Latitude: latOut, Longitude: lonOut };
-  }
 
   // 8×8 stipple patterns approximating WXColorTable.cs:83-120 (LIGHT ≈ 2
   // dots / cell, DENSE ≈ 6 dots / cell). Built once per ctx.
@@ -198,6 +186,7 @@
   // Original generates Polygon[] with 4 GeoPoints each and feeds them to
   // an OpenGL draw. We translate each polygon directly to a canvas path
   // and fill with WXColor.MinColor, then overlay stipple via source-atop.
+  let _availFor = null, _avail = 0;   // availableLevels() cache, per volume
   function draw(ctx) {
     if (!_radials || !window.geoToScreen) return;
     // The WX DCB buttons (starsState.wxLevels) are the single source of truth for what shows — NOT
@@ -319,6 +308,21 @@
         if (!_station) init();
         else fetchRadials();
       }
+    },
+    // Levels 1-6 for which the current volume has any echo, as a bit mask (bit 0 = level 1). The SSA
+    // weather status line (TI 6191.409 Table 2-15 field D) lists these. Computed once per volume.
+    availableLevels() {
+      if (!_radials) return 0;
+      if (_availFor === _radials) return _avail;
+      let m = 0;
+      for (let i = 0; i < _radials.numRadials; i++) {
+        for (const v of _radials.radials[i].values) {
+          for (let l = WX_COLORS.length - 1; l >= 0; l--) if (v > WX_COLORS[l].minValue) { m |= 1 << l; break; }
+        }
+        if (m === 0x3F) break;
+      }
+      _availFor = _radials; _avail = m;
+      return m;
     },
     toggleLevel(n) {
       if (!ensureNexradPrefs()) return;

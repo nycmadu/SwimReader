@@ -1,0 +1,266 @@
+<!DOCTYPE html>
+<html lang="en" data-gtk-page>
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Airport Research</title>
+<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='75' font-size='75'>🛫</text></svg>">
+<link rel="stylesheet" href="/shared/vendor/leaflet/leaflet.css">
+<link rel="stylesheet" href="/shared/common.css?v=3">
+<link rel="stylesheet" href="/flight-table/flight-table.css?v=11">
+<link rel="stylesheet" href="/shared/frame.css?v=4">
+<style>
+    [hidden] { display: none !important; }
+    .cat { font-size: 9.5px; letter-spacing: 1px; padding: 1px 6px; border-radius: 2px; border: 1px solid #333; }
+    .cat.mainline { color: #5588ff; border-color: #243a6a; }
+    .cat.lowcost { color: #88dd66; border-color: #2f5020; }
+    .cat.regional { color: #39d2c0; border-color: #1d4a44; }
+    .cat.cargo { color: #ff8844; border-color: #5a3018; }
+    .cat.charter { color: #cc88ff; border-color: #442a5a; }
+    .cat.other { color: #888; }
+    .partners { font-size: 11px; color: #888; max-width: 520px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .seg { display: inline-flex; border: 1px solid #333; border-radius: 2px; overflow: hidden; }
+    .seg button { background: #111; color: #888; border: 0; border-right: 1px solid #333; font: inherit; font-size: 11px; padding: 3px 9px; cursor: pointer; }
+    .seg button:last-child { border-right: 0; }
+    .seg button.on { background: #2a2a10; color: #cccc44; }
+
+    .kpis { display: flex; flex-wrap: wrap; gap: 1px; background: #1c1c1c; border-bottom: 1px solid #333; flex-shrink: 0; }
+    .kpi { background: #080808; padding: 6px 14px 5px; min-width: 112px; flex: 1; cursor: help; }
+    .kpi .v { color: #fff; font-size: 16px; }
+    .kpi .v .pct { color: #999; font-size: 12px; }
+    .kpi .l { color: #555; font-size: 9px; letter-spacing: 1px; margin-top: 1px; white-space: nowrap; }
+    .tabbar2 { display: flex; align-items: center; border-bottom: 1px solid #333; background: #0a0a0a; flex-shrink: 0; }
+    .tabnote { margin-left: auto; padding-right: 14px; font-size: 10px; color: #555; }
+    .banner { padding: 6px 16px; background: #1a1400; color: #cccc44; font-size: 11px; border-bottom: 1px solid #332a00; flex-shrink: 0; }
+
+    .pane { flex: 1; min-width: 0; min-height: 0; display: flex; }
+    #pane-network { flex-direction: row; }
+    .netmap { flex: 1; position: relative; min-width: 0; }
+    #map { position: absolute; inset: 0; background: #0b0d10; }
+    .darktiles { filter: invert(1) hue-rotate(180deg) saturate(0.35) brightness(0.55) contrast(1.1); }
+    .mapctl { position: absolute; top: 8px; right: 8px; z-index: 500; background: rgba(5,5,5,.9); border: 1px solid #333; padding: 6px 10px; font-size: 11px; color: #aaa; width: 240px; }
+    .mapctl input[type=range] { width: 100%; accent-color: #cccc44; }
+    .mapctl select { width: 100%; margin: 3px 0 7px; }
+    .mapctl .lbl { color: #666; font-size: 9.5px; letter-spacing: 1px; }
+    .maplegend { position: absolute; bottom: 18px; left: 8px; z-index: 500; background: rgba(5,5,5,.9); border: 1px solid #333; padding: 6px 10px; font-size: 10px; color: #888; line-height: 1.7; }
+    .sw { display: inline-block; width: 18px; height: 3px; vertical-align: middle; margin-right: 5px; }
+    .netside { width: 400px; flex-shrink: 0; border-left: 1px solid #333; background: #050505; display: flex; flex-direction: column; min-height: 0; }
+    .sidehead { padding: 8px 12px; border-bottom: 1px solid #222; font-size: 11px; color: #888; line-height: 1.5; }
+    .sidehead b { color: #fff; font-weight: normal; }
+    .sidehead a { color: #cccc44; }
+    .sidetabs { display: flex; border-bottom: 1px solid #333; }
+    .sidebody { flex: 1; overflow: auto; }
+    .leaflet-tooltip.tt { background: #0a0a0a; color: #ddd; border: 1px solid #444; font-family: Consolas, 'Courier New', monospace; font-size: 11px; box-shadow: none; }
+    .leaflet-tooltip.tt:before { display: none; }
+    .leaflet-container { font-family: Consolas, 'Courier New', monospace; }
+
+    table.mini { border-collapse: collapse; width: 100%; font-size: 11.5px; }
+    table.mini th { position: sticky; top: 0; z-index: 1; background: #050505; color: #555; font-weight: normal; font-size: 9.5px; letter-spacing: 1px; text-align: left; padding: 5px 8px; border-bottom: 1px solid #222; cursor: pointer; white-space: nowrap; user-select: none; }
+    table.mini th.sorted, table.mini th:hover { color: #cccc44; }
+    table.mini td { padding: 3px 8px; border-bottom: 1px solid #0f0f0f; white-space: nowrap; }
+    table.mini tbody tr[data-route], table.mini tbody tr[data-apt], table.mini tbody tr[data-key] { cursor: pointer; }
+    table.mini tr:hover td { background: #0c0c0c; }
+    .num { text-align: right; }
+
+    #pane-fleet { flex-direction: column; }
+    .types { display: flex; flex-wrap: wrap; gap: 6px; padding: 8px 12px; border-bottom: 1px solid #222; flex-shrink: 0; }
+    .tchip { border: 1px solid #333; background: #0a0a0a; padding: 4px 10px; font-size: 11px; color: #999; cursor: pointer; }
+    .tchip b { color: #fff; font-weight: normal; }
+    .tchip.on { border-color: #cccc44; color: #cccc44; }
+    /* Per-fleet intel panel */
+    #fleetIntel { flex-shrink: 0; border-bottom: 1px solid #222; }
+    #fleetIntel:empty { border-bottom: 0; }
+    .fi-wrap { display: grid; grid-template-columns: minmax(300px, 1.1fr) minmax(240px, 1fr) minmax(300px, 1.2fr); gap: 0; }
+    .fi-box { padding: 9px 12px; border-right: 1px solid #222; min-width: 0; }
+    .fi-box:last-child { border-right: 0; }
+    .fi-h { font-size: 10px; letter-spacing: 1px; color: #555; margin-bottom: 7px; }
+    .fi-h b { color: #cccc44; letter-spacing: 2px; }
+    .fi-stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(104px, 1fr)); gap: 8px 12px; }
+    /* Fixed tile height: a label that wraps to two lines would otherwise push its own column's
+       next row down and break the alignment across the grid. */
+    .fi-s { min-height: 40px; }
+    .fi-s .v { font-size: 15px; color: #d8d8c0; line-height: 19px; }
+    .fi-s .v small { font-size: 10px; color: #666; }
+    .fi-s .k { font-size: 9px; letter-spacing: .5px; color: #555; white-space: nowrap; }
+    .fi-s .v.warn { color: #ff8c00; }
+    table.fi-t { border-collapse: collapse; width: 100%; font-size: 11px; }
+    table.fi-t th { text-align: left; color: #555; font-weight: normal; font-size: 9px; letter-spacing: .5px; padding: 2px 6px 3px 0; }
+    table.fi-t td { padding: 2px 6px 2px 0; color: #bdbda8; white-space: nowrap; }
+    table.fi-t th.num, table.fi-t td.num { text-align: right; }
+    table.fi-t td.code { color: #cccc44; }
+    table.fi-t tr.more td { color: #555; font-size: 10px; }
+    /* Fleet comparison (no type selected) */
+    table.fleetcmp { border-collapse: collapse; width: 100%; font-size: 11.5px; }
+    table.fleetcmp th { text-align: left; color: #555; font-weight: normal; font-size: 9px; letter-spacing: 1px; padding: 6px 10px 5px; border-bottom: 1px solid #222; white-space: nowrap; }
+    table.fleetcmp td { padding: 4px 10px; border-bottom: 1px solid #141414; white-space: nowrap; }
+    table.fleetcmp th.num, table.fleetcmp td.num { text-align: right; }
+    table.fleetcmp tr { cursor: pointer; }
+    table.fleetcmp tr:hover td { background: #141407; }
+    table.fleetcmp .ty { color: #cccc44; }
+    .bar { display: inline-block; height: 7px; background: #cccc44; vertical-align: middle; border-radius: 1px; }
+    .bar.dim { background: #3a3a22; }
+
+    .fleetbar { display: flex; gap: 10px; align-items: center; padding: 6px 12px; border-bottom: 1px solid #222; flex-shrink: 0; }
+    .list { flex: 1; overflow: auto; }
+    table.grid { border-collapse: collapse; width: 100%; min-width: 1250px; font-size: 12px; }
+    table.grid thead th { position: sticky; top: 0; z-index: 2; background: #050505; color: #555; font-weight: normal; font-size: 10px; letter-spacing: 1px; text-align: left; padding: 7px 9px; border-bottom: 1px solid #333; cursor: pointer; user-select: none; white-space: nowrap; }
+    table.grid thead th:hover, table.grid thead th.sorted { color: #cccc44; }
+    /* Numeric headers follow their column. headCells() already marks them .num; without this
+       every number sat right under a header sitting left. */
+    table.grid .num, table.grid thead th.num { text-align: right; }
+    table.grid tbody td { padding: 4px 9px; border-bottom: 1px solid #111; white-space: nowrap; }
+    table.grid tbody tr { cursor: pointer; }
+    table.grid tbody tr:hover td { background: #0c0c0c; }
+    table.grid tbody tr.sel td { background: #10140a; }
+    .reg { color: #fff; }
+    .dim { color: #777; }
+    .warn { color: #ff8844; }
+    .good { color: #44aa44; }
+    .cs-mine { color: #cccc44; }
+    .cs-other { color: #4f8fff; }
+    .cs-nonrev { color: #ffa64d; }
+
+    #pane-intel { overflow: auto; display: block; }
+    .intel { display: grid; grid-template-columns: repeat(auto-fill, minmax(430px, 1fr)); gap: 10px; padding: 12px; }
+    .card2 { background: #070707; border: 1px solid #222; padding: 10px 12px; min-width: 0; }
+    .card2.wide { grid-column: 1 / -1; }
+    .card2 h3 { font-size: 10px; letter-spacing: 1px; color: #999; font-weight: normal; margin-bottom: 3px; }
+    .card2 .sub { font-size: 10.5px; color: #555; margin-bottom: 8px; }
+    .card2 .scroll { max-height: 300px; overflow: auto; }
+    .hb { display: grid; grid-template-columns: 170px 1fr 54px; gap: 8px; align-items: center; font-size: 11px; padding: 2px 0; }
+    .hb[data-apt] { cursor: pointer; }
+    .hb:hover .hl { color: #cccc44; }
+    .hb .hl { color: #aaa; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .hbar { background: #111; height: 9px; }
+    .hbar i { display: block; height: 100%; }
+    .hv { text-align: right; color: #ccc; }
+    svg text { font-family: Consolas, 'Courier New', monospace; }
+
+    .loading { color: #555; font-size: 11px; padding: 10px 0; }
+    .empty { padding: 40px; color: #666; font-size: 12px; line-height: 1.7; }
+
+    @media (max-width: 900px) {
+        #pane-network { flex-direction: column; }
+        .netmap { min-height: 52vh; flex: none; }
+        .netside { width: auto; border-left: 0; border-top: 1px solid #333; flex: 1; }
+        .intel { grid-template-columns: 1fr; }
+        .partners { display: none; }
+        .maplegend { display: none; }
+        .fbar select { max-width: 100%; flex: 1 1 200px; }
+    }
+    .nav-up {
+        transform: translateY(0.5px);
+    }
+    /* Dark theme for Leaflet zoom controls */
+    .leaflet-control-zoom {
+        background: rgba(5,5,5,.9) !important;
+        border: 1px solid #333 !important;
+        border-radius: 2px !important;
+    }
+    .leaflet-control-zoom-in, .leaflet-control-zoom-out {
+        background: #050505 !important;
+        color: #aaa !important;
+        border: 1px solid #333 !important;
+        border-radius: 0 !important;
+        width: 26px !important;
+        height: 26px !important;
+        font-size: 12px !important;
+    }
+    .leaflet-control-zoom-in:hover, .leaflet-control-zoom-out:hover {
+        background: #1a1a1a !important;
+        color: #cccc44 !important;
+    }
+
+    .fbar { display: flex; flex-wrap: wrap; gap: 8px 14px; align-items: center; padding: 6px 14px; border-bottom: 1px solid #333; background: #070707; flex-shrink: 0; font-size: 11px; color: #888; }
+    .fbar select { max-width: 260px; }
+    .fbar .lbl { color: #666; font-size: 9.5px; letter-spacing: 1px; }
+    .fbar a { color: #cccc44; }
+    .hubtag { font-size: 9.5px; letter-spacing: 1px; padding: 1px 6px; border-radius: 2px; border: 1px solid #4a4a2a; color: #cccc44; }
+    .tzn { font-size: 11px; color: #777; }
+    #pane-carriers, #pane-banks { overflow: auto; display: block; }
+    .share { display: inline-block; height: 8px; background: #cccc44; vertical-align: middle; border-radius: 1px; }
+    .share.t { background: #39d2c0; }
+    table.grid.cmp { min-width: 900px; }
+    table.grid tr.on td { background: #16160a; }
+    .banks { display: block; max-width: 100%; }
+    .smalls .banks { width: 100%; height: auto; }
+    .legend2 { font-size: 10.5px; color: #888; margin: 4px 0 8px; }
+    .legend2 i { display: inline-block; width: 10px; height: 10px; vertical-align: -1px; margin: 0 4px 0 10px; }
+    .legend2 i:first-child { margin-left: 0; }
+    .smalls { display: grid; grid-template-columns: repeat(auto-fill, minmax(280px, 1fr)); gap: 10px; }
+    .smalls .h { font-size: 10.5px; color: #aaa; margin-bottom: 2px; }
+    .smalls .h b { color: #cccc44; font-weight: normal; }
+    .rtl { color: #cccc44; }
+    .netside { width: 450px; }
+    table.mini td.city { max-width: 100px; overflow: hidden; text-overflow: ellipsis; }
+</style>
+<!-- GTK look on the home desktop; phones keep the dark look (shared/gtk.js) -->
+<script src="/shared/gtk.js"></script>
+<link rel="stylesheet" href="/shared/gtk-theme.css">
+<link rel="stylesheet" href="/shared/gtk.css">
+<link rel="stylesheet" href="/flight-table/flight-table.gtk.css">
+<link rel="stylesheet" href="/shared/research.gtk.css">
+</head>
+<body>
+<a class="nav-home" href="/">&larr; HOME</a>
+<div class="topbar" style="padding-left:100px">
+    <h1 id="title">AIRPORT</h1>
+    <span class="hubtag" id="hub" hidden></span>
+    <span class="tzn" id="tzn"></span>
+    <span class="status" id="status">loading...</span>
+    <div class="stats"><div class="seg" id="win"></div></div>
+</div>
+<div class="kpis" id="kpis"></div>
+<div class="fbar">
+    <span class="lbl">AIRLINE</span>
+    <select class="filter-select" id="fCarrier"><option value="">All airlines</option></select>
+    <span class="lbl">FLEET TYPE</span>
+    <select class="filter-select" id="fType"><option value="">All fleet types</option></select>
+    <span id="fLinks"></span>
+</div>
+<div class="tabbar2">
+    <div class="tab active" data-tab="network">NETWORK</div>
+    <div class="tab" data-tab="carriers">CARRIERS &amp; FLEET</div>
+    <div class="tab" data-tab="banks">BANKS</div>
+    <span class="tabnote" id="tabnote"></span>
+</div>
+<div class="banner" id="banner" hidden></div>
+
+<div class="main" id="main">
+    <section class="pane" id="pane-network">
+        <div class="netmap">
+            <div id="map"></div>
+            <div class="mapctl">
+                <div>Min frequency: <b id="minPwLabel" style="color:#cccc44">0</b> flights/week</div>
+                <input type="range" id="minPw" min="0" max="100" step="1" value="0">
+                <div id="routeShown" class="dim"></div>
+            </div>
+            <div class="maplegend">
+                <div><span class="sw" style="background:#ffdd55"></span>10+ /day</div>
+                <div><span class="sw" style="background:#cccc44"></span>3–10 /day</div>
+                <div><span class="sw" style="background:#9a9a3a"></span>1–3 /day</div>
+                <div><span class="sw" style="background:#5d6a48"></span>under 1 /day</div>
+                <div>● size = flights to and from it</div>
+            </div>
+        </div>
+        <div class="netside">
+            <div class="sidehead" id="sideHead"></div>
+            <div class="sidebody" id="sideBody"></div>
+        </div>
+    </section>
+
+    <section class="pane" id="pane-carriers" hidden>
+        <div class="intel" id="carriers"></div>
+    </section>
+
+    <section class="pane" id="pane-banks" hidden>
+        <div class="intel" id="banks"></div>
+    </section>
+</div>
+
+<script src="/shared/vendor/leaflet/leaflet.js"></script>
+<script src="/airports/airport.js"></script>
+<script src="/shared/frame.js?v=4"></script>
+<script src="/shared/disclaimer.js?v=4"></script>
+</body>
+</html>

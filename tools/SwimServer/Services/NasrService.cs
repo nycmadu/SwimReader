@@ -15,6 +15,16 @@ static class NasrService
 {
     static readonly Regex AirwayPattern = new(@"^[JVQTLMNP]\d+$", RegexOptions.Compiled);
 
+    // Any ATS route designator: one or two letters and a number (J60, Q42, AR22 Atlantic Route,
+    // UL9, A555). A private airport can carry the same id (AR22 is also an Arkansas airfield's
+    // LID), so a token of this shape inside a route is never placed as an airport.
+    static readonly Regex RouteIdPattern = new(@"^[A-Z]{1,2}\d{1,4}$", RegexOptions.Compiled);
+
+    /// <summary>True when a route token names an airway, not a point: shaped like a route
+    /// designator and not a NAVAID or fix by that name.</summary>
+    internal static bool IsRouteDesignator(string token, NasrData nasr) =>
+        RouteIdPattern.IsMatch(token) && !nasr.Navaids.ContainsKey(token) && !nasr.Fixes.ContainsKey(token);
+
     // ── Loader ──────────────────────────────────────────────────────────────
 
     /// <summary>
@@ -51,7 +61,8 @@ static class NasrService
         var navFile = Path.Combine(cycleDir, "NAV_BASE.csv");
         var ilsFile = Path.Combine(cycleDir, "ILS_BASE.csv");
         var rwyFile = Path.Combine(cycleDir, "APT_RWY_END.csv");
-        if (!File.Exists(navFile) || !File.Exists(ilsFile) || !File.Exists(rwyFile))
+        var frqFile = Path.Combine(cycleDir, "FRQ.csv");
+        if (!File.Exists(navFile) || !File.Exists(ilsFile) || !File.Exists(rwyFile) || !File.Exists(frqFile))
         {
             Console.WriteLine($"[NASR] Downloading cycle {dateStr}...");
             await DownloadNasr(effectiveDate, cycleDir);
@@ -84,6 +95,23 @@ static class NasrService
             Console.WriteLine($"[NASR]   Runways: {data.Runways.Count} airports, {data.Runways.Sum(kv => kv.Value.Count)} runways");
         }
         catch (Exception ex) { Console.WriteLine($"[NASR]   Runway parse skipped: {ex.Message}"); }
+
+        // Frequencies (optional): the UNICOM/CTAF the STARS emergency airport readout prints.
+        try
+        {
+            data.Unicom = ParseUnicom(frqFile);
+            Console.WriteLine($"[NASR]   UNICOM/CTAF: {data.Unicom.Count} facilities");
+        }
+        catch (Exception ex) { Console.WriteLine($"[NASR]   FRQ parse skipped: {ex.Message}"); }
+
+        // TSD Map Overlays classes (optional; a failure only leaves those overlays empty).
+        try
+        {
+            data.NavaidClasses = TsdOverlays.ReadNavaids(Path.Combine(cycleDir, "NAV_BASE.csv"));
+            data.FixClasses = TsdOverlays.ReadFixes(Path.Combine(cycleDir, "FIX_BASE.csv"));
+            Console.WriteLine($"[NASR]   TSD overlay classes: {data.NavaidClasses.Count} navaids, {data.FixClasses.Count} fixes");
+        }
+        catch (Exception ex) { Console.WriteLine($"[NASR]   TSD overlay classes skipped: {ex.Message}"); }
 
         data.Airways = ParseAwyBase(Path.Combine(cycleDir, "AWY_BASE.csv"));
         Console.WriteLine($"[NASR]   Airways: {data.Airways.Count} routes");
@@ -177,7 +205,7 @@ static class NasrService
 
         // Extract the CSV files we need from the inner zip
         var needed = new[] { "NAV_BASE.csv", "FIX_BASE.csv", "AWY_BASE.csv", "APT_BASE.csv", "ILS_BASE.csv",
-                             "APT_RWY.csv", "APT_RWY_END.csv" };
+                             "APT_RWY.csv", "APT_RWY_END.csv", "FRQ.csv" };
         // Also extract STAR, DP, and ILS procedure files
         using (var innerZip = ZipFile.OpenRead(innerZipPath))
         {
@@ -197,6 +225,11 @@ static class NasrService
             }
         } // innerZip closed here — safe to delete
 
+        // A subscription without FRQ.csv must not send every later start back here: the cached-cycle
+        // check above looks for it. An empty file parses to no frequencies.
+        var frq = Path.Combine(outputDir, "FRQ.csv");
+        if (!File.Exists(frq)) { File.WriteAllText(frq, ""); Console.WriteLine("[NASR]   FRQ.csv not in this subscription"); }
+
         // Cleanup temp zips
         File.Delete(tempZip);
         File.Delete(innerZipPath);
@@ -204,7 +237,7 @@ static class NasrService
 
     // ── CSV parsers ────────────────────────────────────────────────────────
 
-    static List<string> ParseCsvLine(string line)
+    internal static List<string> ParseCsvLine(string line)
     {
         var fields = new List<string>();
         var i = 0;
@@ -323,7 +356,8 @@ static class NasrService
             if (double.TryParse(Col(iMagV), out var mv))
                 magVar = Col(iMagH).Equals("W", StringComparison.OrdinalIgnoreCase) ? -mv : mv;
             var ai = new AirportInfo(lid, icao, Col(iName), Col(iCity), Col(iStateC),
-                lat, lon, elevFt, magVar, Col(iArtcc), Col(iTwr));
+                lat, lon, elevFt, magVar, Col(iArtcc), Col(iTwr),
+                Col(iSiteType), Col(iUse), Col(iStatus));
             info.TryAdd(lid, ai);
             if (!string.IsNullOrEmpty(icao)) infoIcao.TryAdd(icao, ai);
 
@@ -412,6 +446,38 @@ static class NasrService
         }
         // Longest first — the order a tower display lists them, and a sane default "primary runway".
         foreach (var rl in result.Values) rl.Sort((a, b) => (b.LenFt ?? 0).CompareTo(a.LenFt ?? 0));
+        return result;
+    }
+
+    /// <summary>
+    /// FRQ.csv, the consolidated frequency file (AIS 21-03). The column names below are the ones the
+    /// NASR CSV layout uses as far as we know; the header is logged so a mismatch shows up, and a
+    /// missing column just leaves the map empty. UNICOM wins over CTAF, as the STARS readout says UNICOM.
+    /// </summary>
+    static Dictionary<string, string> ParseUnicom(string path)
+    {
+        var result = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        if (!File.Exists(path)) return result;
+        using var r = new StreamReader(path);
+        if (r.ReadLine() is not { } header) return result;
+        var h = ParseCsvLine(header);
+        int iFac = ColIdx(h, "SERVICED_FACILITY");
+        if (iFac < 0) iFac = ColIdx(h, "FACILITY");
+        int iFreq = ColIdx(h, "FREQ"), iUse = ColIdx(h, "FREQ_USE");
+        Console.WriteLine($"[NASR]   FRQ columns: fac={iFac} freq={iFreq} use={iUse} of {h.Count}");
+        if (iFac < 0 || iFreq < 0 || iUse < 0) return result;
+        var isUnicom = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        while (r.ReadLine() is { } line)
+        {
+            var f = ParseCsvLine(line);
+            string C(int i) => i >= 0 && i < f.Count ? f[i].Trim() : "";
+            var fac = C(iFac); var use = C(iUse).ToUpperInvariant(); var freq = C(iFreq);
+            if (fac.Length == 0 || freq.Length == 0) continue;
+            bool unicom = use.Contains("UNICOM"), ctaf = use.Contains("CTAF");
+            if (!unicom && !ctaf) continue;
+            if (unicom && !isUnicom.Contains(fac)) { result[fac] = freq; isUnicom.Add(fac); }
+            else if (!result.ContainsKey(fac)) result[fac] = freq;
+        }
         return result;
     }
 
@@ -547,7 +613,7 @@ static class NasrService
 
     // Parse SID/STAR procedure CSV files — adaptive header detection
     // These files have a route/leg structure with fix sequences per procedure
-    static Dictionary<string, List<ProcedureDef>> ParseProcedureCsvs(string cycleDir, string type, out Dictionary<string, List<ProcedureFullDef>> fullResult)
+    internal static Dictionary<string, List<ProcedureDef>> ParseProcedureCsvs(string cycleDir, string type, out Dictionary<string, List<ProcedureFullDef>> fullResult)
     {
         // type = "STAR" or "DP"
         // Files: {type}_BASE.csv has procedure name + airport, {type}_RTE.csv has fix sequences
@@ -723,6 +789,17 @@ static class NasrService
                     transName = tc.Trim().ToUpperInvariant();
                 }
 
+                // NASR does not store every transition in the same direction (BWI CONLE5's SCOOB
+                // transition came out CONLE first, so the reverse above turned it backward and the
+                // route drew SCOOB, COLIN, AMEEE, CONLE). The transition's own fix is its enroute
+                // end: last on a SID, first on a STAR. Orient by that name.
+                if (!string.IsNullOrEmpty(transName))
+                {
+                    bool firstIs = tranFixes[0].Equals(transName, StringComparison.OrdinalIgnoreCase);
+                    bool lastIs = tranFixes[^1].Equals(transName, StringComparison.OrdinalIgnoreCase);
+                    if (type == "DP" ? firstIs && !lastIs : lastIs && !firstIs) tranFixes.Reverse();
+                }
+
                 // Key by the enroute endpoint: SID = last fix, STAR = first fix
                 var endpointKey = type == "DP" ? tranFixes[^1] : tranFixes[0];
                 if (!string.IsNullOrEmpty(endpointKey))
@@ -730,6 +807,17 @@ static class NasrService
                 // Also register by transition name
                 if (!string.IsNullOrEmpty(transName) && !transitions.ContainsKey(transName))
                     transitions[transName] = tranFixes;
+            }
+
+            // The body joins its transitions: a SID's body ends where they start, a STAR's starts
+            // where they end. If only the other end of the body touches them, the body is backward.
+            if (bodyFixes.Count > 1 && transitions.Count > 0)
+            {
+                bool Touch(string f) => transitions.Values.Any(t =>
+                    (type == "DP" ? t[0] : t[^1]).Equals(f, StringComparison.OrdinalIgnoreCase));
+                var joinEnd = type == "DP" ? bodyFixes[^1] : bodyFixes[0];
+                var otherEnd = type == "DP" ? bodyFixes[0] : bodyFixes[^1];
+                if (!Touch(joinEnd) && Touch(otherEnd)) bodyFixes.Reverse();
             }
 
             foreach (var ident in identifiers)
@@ -802,6 +890,10 @@ static class NasrService
             {
                 // Skip tokens that are just the origin/destination (already added)
                 if (token == origin?.ToUpperInvariant() || token == destination?.ToUpperInvariant()) continue;
+
+                // An airway we have no definition for (an Atlantic Route, an oceanic or foreign
+                // route): skip it rather than place a same-named airport.
+                if (IsRouteDesignator(token, nasr)) continue;
 
                 // Fix/navaid/airport
                 var pt = LookupPoint(token, lastPt, nasr);
@@ -1108,4 +1200,85 @@ static class NasrService
         var dlon = (lon1 - lon2) * Math.Cos(lat1 * Math.PI / 180);
         return dlat * dlat + dlon * dlon;
     }
+
+    // ── Route resolver that keeps the identifiers ────────────────────────
+    //
+    // ResolveRoute above returns bare points for drawing a filed route behind an aircraft. A reroute,
+    // a play or a CDR is drawn on its own and labeled fix by fix, so this keeps each point's name and
+    // reports what it could not place. It is simpler on procedures: a STAR is entered from its
+    // transition when the route arrives at one, a SID leaves by the transition the next token names,
+    // and otherwise the body is drawn.
+    public static (List<NavPoint> points, List<string> unresolved) ResolveNamed(string routeText, string? origin,
+        string? destination, NasrData nasr)
+    {
+        var pts = new List<NavPoint>();
+        var bad = new List<string>();
+        NavPoint? last = null;
+        void Add(NavPoint p)
+        {
+            if (last is not null && last.Ident == p.Ident && Math.Abs(last.Lat - p.Lat) < 1e-6) return;
+            pts.Add(p); last = p;
+        }
+        if (!string.IsNullOrEmpty(origin) && LookupAirport(origin, nasr) is { } o) Add(o with { Ident = origin });
+
+        var tokens = routeText.Split(new[] { ' ', '.' }, StringSplitOptions.RemoveEmptyEntries)
+            .Select(t => t.ToUpperInvariant())
+            .Where(t => t != "DCT" && t != "/")
+            .ToArray();
+        for (int i = 0; i < tokens.Length; i++)
+        {
+            var token = tokens[i];
+            if (TryParseLatLon(token) is { } ll) { Add(new NavPoint(token, ll.lat, ll.lon)); continue; }
+            var slash = token.IndexOf('/');
+            if (slash > 0) token = token[..slash];
+            if (token == origin?.ToUpperInvariant() || token == destination?.ToUpperInvariant()) continue;
+
+            if ((AirwayPattern.IsMatch(token) || IsRouteDesignator(token, nasr)) && nasr.Airways.ContainsKey(token))
+            {
+                string? exit = i + 1 < tokens.Length ? tokens[i + 1] : null;
+                if (exit is not null && exit.IndexOf('/') is var es and > 0) exit = exit[..es];
+                var awy = ResolveAirway(token, last, exit, nasr);
+                if (awy.Count == 0) { bad.Add(token); continue; }
+                foreach (var p in awy) Add(p);
+                if (exit is not null && awy[^1].Ident.Equals(exit, StringComparison.OrdinalIgnoreCase)) i++;
+                continue;
+            }
+
+            // An airway NASR doesn't carry (AR22, an oceanic route) is reported, not placed at a
+            // same-named airport.
+            if (IsRouteDesignator(token, nasr)) { bad.Add(token); continue; }
+
+            var pt = LookupPoint(token, last, nasr);
+            if (pt is not null) { Add(pt); continue; }
+
+            // A SID or STAR, usually with its version digit ("JFUND2", "OOSHN5").
+            if (nasr.Procedures.TryGetValue(token, out var procs) && procs.Count > 0)
+            {
+                var proc = procs.FirstOrDefault(p =>
+                        (!string.IsNullOrEmpty(origin) && p.Airport.Equals(StripK(origin), StringComparison.OrdinalIgnoreCase)) ||
+                        (!string.IsNullOrEmpty(destination) && p.Airport.Equals(StripK(destination), StringComparison.OrdinalIgnoreCase)))
+                    ?? procs[0];
+                if (proc.Type == "STAR" && last is not null && proc.Transitions.TryGetValue(last.Ident, out var tin))
+                    foreach (var f in tin.Skip(1)) if (LookupPoint(f, last, nasr) is { } tp) Add(tp);
+                int start = 0;
+                if (last is not null)
+                {
+                    var at = proc.Fixes.FindIndex(f => f.Equals(last.Ident, StringComparison.OrdinalIgnoreCase));
+                    if (at >= 0) start = at + 1;
+                }
+                foreach (var f in proc.Fixes.Skip(start)) if (LookupPoint(f, last, nasr) is { } bp) Add(bp);
+                if (proc.Type == "DP" && i + 1 < tokens.Length && proc.Transitions.TryGetValue(tokens[i + 1], out var tout))
+                {
+                    foreach (var f in tout) if (LookupPoint(f, last, nasr) is { } tp) Add(tp);
+                    i++;
+                }
+                continue;
+            }
+            bad.Add(token);
+        }
+        if (!string.IsNullOrEmpty(destination) && LookupAirport(destination, nasr) is { } d) Add(d with { Ident = destination });
+        return (pts, bad);
+    }
+
+    static string StripK(string a) => a.Length == 4 && a[0] == 'K' ? a[1..] : a;
 }

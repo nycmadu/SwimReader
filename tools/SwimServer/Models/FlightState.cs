@@ -12,6 +12,14 @@ class FlightState
     public string? Operator { get; set; }
     public string? Originator { get; set; }
     public string? FlightStatus { get; set; }
+    // See DroppedStatus: when we first got SFDPS's DROPPED for this flight (null otherwise).
+    public DateTime? DroppedAt { get; set; }
+    // See FlightGroups: the flight this record is a center copy of, whether it represents it,
+    // the flight's lifecycle, and its copies ("FAC:gufi") when there is more than one.
+    public string? FlightKey { get; set; }
+    public bool FlightPrimary { get; set; } = true;
+    public string? Lifecycle { get; set; }
+    public string[]? FlightCopies { get; set; }
     public string? Origin { get; set; }
     public string? Destination { get; set; }
     public string? AlternateAerodrome { get; set; }
@@ -19,6 +27,10 @@ class FlightState
     public string? Registration { get; set; }
     public string? WakeCategory { get; set; }
     public string? ModeSCode { get; set; }
+    /// <summary>A reported Mode S code that differs from <see cref="ModeSCode"/>, and how many
+    /// consecutive messages have carried it. See <see cref="ModeSAddress"/>.</summary>
+    [System.Text.Json.Serialization.JsonIgnore] public string? ModeSCandidate { get; set; }
+    [System.Text.Json.Serialization.JsonIgnore] public int ModeSCandidateCount { get; set; }
     public string? EquipmentQualifier { get; set; }
     public string? AircraftPerformance { get; set; } // ICAO performance category (A-E)
     public string? Squawk { get; set; }            // Current/received beacon code
@@ -55,6 +67,25 @@ class FlightState
     public double? RequestedSpeed { get; set; }
     public double? TrackVelocityX { get; set; }
     public double? TrackVelocityY { get; set; }
+
+    // Ground distance flown while SFDPS tracked it (sum of position-to-position legs) and the first
+    // tracked position. POET's Distance metric compares this with the filed route's length; read
+    // when the post-ops leg closes. Not sent to clients.
+    [System.Text.Json.Serialization.JsonIgnore] public double FlownNm { get; set; }
+    [System.Text.Json.Serialization.JsonIgnore] public double? FirstLat { get; set; }
+    [System.Text.Json.Serialization.JsonIgnore] public double? FirstLon { get; set; }
+
+    /// <summary>Adds the leg from the held position to a new one. A jump past 60 NM between two
+    /// updates is a bad fix or a re-acquired track, not flying, and is left out.</summary>
+    public void AccumulateFlown(double lat, double lon)
+    {
+        if (Latitude is { } a && Longitude is { } b)
+        {
+            var nm = NasrService.HaversineNm(a, b, lat, lon);
+            if (nm < 60) FlownNm += nm;
+        }
+        else if (FirstLat == null) { FirstLat = lat; FirstLon = lon; }
+    }
 
     // ERAM position enrichment (from position sub-elements)
     public bool CoastIndicator { get; set; }           // from @coastIndicator on <position>
@@ -340,7 +371,11 @@ class FlightState
             ComputerId,
             ComputerIds = ComputerIds.IsEmpty ? null : new Dictionary<string, string>(ComputerIds),
             Operator = _ladd ? null : Operator,
-            Originator, FlightStatus,
+            Originator, FlightStatus = DroppedStatus.Display(this, DateTime.UtcNow),
+            StatusInferred = DroppedStatus.StillTracked(this, DateTime.UtcNow) ? true : (bool?)null,
+            FlightKey, Lifecycle,
+            FlightPrimary = FlightPrimary ? (bool?)null : false,      // only send when false
+            FlightCopies,
             Origin, Destination, AircraftType, WakeCategory,
             AssignedAltitude, AssignedVfr, BlockFloor, BlockCeiling,
             InterimAltitude, ReportedAltitude,
@@ -371,6 +406,10 @@ class FlightState
             // Age of the radar fix itself. PosAge minus FixAge is the feed's lag; display logic still
             // runs off PosAge so that coast/extrapolation behavior is unchanged by this field.
             FixAge = PositionFixTime == default ? (int?)null : (int)(DateTime.UtcNow - PositionFixTime).TotalSeconds,
+            // RVSM approval and ADS-B out from the plan, for the ERAM scope's Non-RVSM and Non-ADS-B
+            // indicators (TI 6110.100 4.12, 4.2.5). Null when the plan does not say.
+            Rvsm = EdstLists.IsRvsm(CommunicationCode, NavigationCode),
+            Adsb = EdstLists.HasAdsb(SurveillanceCode),
             History = includeHistory ? HistoryWithAge(historyMax) : null
         };
     }
@@ -412,7 +451,12 @@ class FlightState
             HandoffEvent, HandoffReceiving, HandoffTransferring, HandoffAccepting, HandoffForced,
             PointoutOriginatingUnit, PointoutReceivingUnit,
             ClearanceHeading, ClearanceSpeed, ClearanceText,
-            FlightStatus,
+            FlightStatus = DroppedStatus.Display(this, DateTime.UtcNow),
+            SfdpsStatus = FlightStatus,
+            StatusInferred = DroppedStatus.StillTracked(this, DateTime.UtcNow) ? true : (bool?)null,
+            FlightKey, Lifecycle,
+            FlightPrimary = FlightPrimary ? (bool?)null : false,      // only send when false
+            FlightCopies,
             LastSeen = LastSeen.ToString("HH:mm:ss"),
             PosAge = LastPositionTime == default ? (int?)null : (int)(DateTime.UtcNow - LastPositionTime).TotalSeconds,
             // Age of the radar fix itself. PosAge minus FixAge is the feed's lag; display logic still

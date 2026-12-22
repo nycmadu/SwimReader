@@ -41,8 +41,13 @@ class AsdexBridge
     // airport → HoldbarMapper
     private readonly ConcurrentDictionary<string, HoldbarMapper> _holdbarMappers = new();
 
-    /// <summary>Callback for non-SMES messages (topic, xmlBody). Set before Start().</summary>
-    public Action<string, string>? OnOtherMessage { get; set; }
+    /// <summary>
+    /// Handler for non-SMES messages (topic, xmlBody). Called OUTSIDE the process gates, so it
+    /// may only parse and touch thread-safe state; it returns the state update, which the
+    /// receiver runs under the topic's gate, or null when there is nothing to apply. Set
+    /// before Start().
+    /// </summary>
+    public Func<string, string, Action?>? PrepareOther { get; set; }
 
     /// <summary>Called for each track during FlushDirty to enrich with SFDPS/TDLS data. Set before Start().</summary>
     public Action<AsdexTrack>? OnEnrich { get; set; }
@@ -82,6 +87,7 @@ class AsdexBridge
     {
         var receivers = SolaceTuning.Receivers("STDDS_FLOWS", 1);
         FeedHealth.Register("STDDS", receivers);
+        FeedHealth.RegisterGates("STDDS", GateNames);
         for (int i = 0; i < receivers; i++)
         {
             var idx = i;
@@ -97,9 +103,27 @@ class AsdexBridge
     /// the shared queue. Several of these drain the queue in parallel — see SolaceTuning and the
     /// CLAUDE.md note on the per-session ceiling.
     /// </summary>
-    // Receivers run in parallel for the transport only; message processing stays serialized so
-    // the per-track/per-flight state updates keep the single-threaded world they were written for.
-    private readonly object _processGate = new();
+    // One gate per STDDS sub-service. Each bridge's state (ASDE-X tracks, TAIS tracks, TDLS
+    // messages) is still updated by one thread at a time, which is the world it was written for,
+    // but the bridges no longer queue behind each other: with the whole queue now ours
+    // (SWIMSERVER_STDDS_QUEUE) a single gate held SMES + TAIS + TDES parsing back to back and
+    // read "saturated". XML parsing happens before the gate, in parallel across receivers.
+    internal const int GateSmes = 0, GateTais = 1, GateTdes = 2, GateAux = 3;
+    internal static readonly string[] GateNames = { "SMES", "TAIS", "TDES", "AUX" };
+    private readonly object[] _gates = { new(), new(), new(), new() };
+
+    internal static int GateFor(string topic) =>
+        topic.StartsWith("SMES/", StringComparison.OrdinalIgnoreCase) ? GateSmes
+        : topic.StartsWith("TAIS/", StringComparison.OrdinalIgnoreCase) ? GateTais
+        : topic.StartsWith("TDES/", StringComparison.OrdinalIgnoreCase) ? GateTdes
+        : GateAux;
+
+    private static string? Body(IMessage m, Encoding enc)
+    {
+        if (m.BinaryAttachment is { Length: > 0 }) return enc.GetString(m.BinaryAttachment);
+        if (m.XmlContent is { Length: > 0 }) return enc.GetString(m.XmlContent);
+        return null;
+    }
 
     private void Run(int receiverIndex)
     {
@@ -148,32 +172,38 @@ class AsdexBridge
                         using var h = FeedHealth.Track("STDDS", m);
                         var topic = m.Destination?.Name ?? "";
                         Interlocked.Exchange(ref lastMsgTicks, DateTime.UtcNow.Ticks);
-                        lock (_processGate)
+                        // Parse first, outside any lock: XDocument.Parse is most of the cost
+                        // and touches no shared state, so the receivers do it in parallel.
+                        // Only the state update runs under a gate, and each sub-service has
+                        // its own (see GateFor), so a TAIS update never waits on an SMES one.
+                        var gate = GateFor(topic);
+                        Action? apply = null;
+                        if (gate == GateSmes)
                         {
-                            h.Locked();
-                            if (topic.StartsWith("SMES/", StringComparison.OrdinalIgnoreCase))
-                            {
-                                ProcessSmes(m);
-                            }
-                            else if (OnOtherMessage is not null)
-                            {
-                                string? body = null;
-                                // FAA TAIS publishes XML declared as encoding="UTF-8" but
-                                // stuffs raw single-byte sector codes (0x80-0xFF) into
-                                // <scratchPad2> and <runway> on inter-facility handoffs.
-                                // UTF-8 decode replaces those bytes with U+FFFD, losing
-                                // the receiver-TCP data. Decode as ISO-8859-1 instead —
-                                // round-trips every byte 0x00-0xFF to U+0000-U+00FF
-                                // losslessly. The XML body is essentially ASCII + a
-                                // handful of high bytes, so Latin-1 is safe here even
-                                // though the declared encoding lies.
-                                var enc = Encoding.GetEncoding(28591); // ISO-8859-1
-                                if (m.BinaryAttachment is { Length: > 0 })
-                                    body = enc.GetString(m.BinaryAttachment);
-                                else if (m.XmlContent is { Length: > 0 })
-                                    body = enc.GetString(m.XmlContent);
-                                if (body is not null) OnOtherMessage(topic, body);
-                            }
+                            var smesBody = Body(m, Encoding.UTF8);
+                            var doc = smesBody is null ? null : ParseXml(smesBody, "SMES");
+                            if (doc is not null) apply = () => ApplySmes(doc);
+                        }
+                        else if (PrepareOther is not null)
+                        {
+                            // FAA TAIS publishes XML declared as encoding="UTF-8" but
+                            // stuffs raw single-byte sector codes (0x80-0xFF) into
+                            // <scratchPad2> and <runway> on inter-facility handoffs.
+                            // UTF-8 decode replaces those bytes with U+FFFD, losing
+                            // the receiver-TCP data. Decode as ISO-8859-1 instead —
+                            // round-trips every byte 0x00-0xFF to U+0000-U+00FF
+                            // losslessly. The XML body is essentially ASCII + a
+                            // handful of high bytes, so Latin-1 is safe here even
+                            // though the declared encoding lies.
+                            var body = Body(m, Encoding.GetEncoding(28591)); // ISO-8859-1
+                            if (body is not null) apply = PrepareOther(topic, body);
+                        }
+                        if (apply is null) return;
+                        h.Waiting();
+                        lock (_gates[gate])
+                        {
+                            h.Locked(gate);
+                            apply();
                         }
                     },
                     (_, flowArgs) => Console.WriteLine($"[STDDS Flow] {flowArgs.Event} - {flowArgs.Info}"));
@@ -207,18 +237,33 @@ class AsdexBridge
 
     // ── SMES XML parsing ────────────────────────────────────────────────────
 
-    private void ProcessSmes(IMessage message)
+    /// <summary>Parse + apply for one SMES body, apart from the Solace message so tests can
+    /// feed it SMES XML. The receivers call the two halves separately.</summary>
+    internal void ProcessSmesXml(string body)
     {
-        string? body = null;
-        if (message.BinaryAttachment is { Length: > 0 })
-            body = Encoding.UTF8.GetString(message.BinaryAttachment);
-        else if (message.XmlContent is { Length: > 0 })
-            body = Encoding.UTF8.GetString(message.XmlContent);
-        if (body is null) return;
+        var doc = ParseXml(body, "SMES");
+        if (doc is not null) ApplySmes(doc);
+    }
 
+    /// <summary>
+    /// Parses a message body with no shared state touched, so the receivers can run it in
+    /// parallel OUTSIDE the process gates. Null on malformed XML (logged).
+    /// </summary>
+    internal static XDocument? ParseXml(string body, string tag)
+    {
+        try { return XDocument.Parse(body); }
+        catch (Exception ex)
+        {
+            Console.Error.WriteLine($"[{tag}] {ex.GetType().Name}: {ex.Message}");
+            return null;
+        }
+    }
+
+    /// <summary>The state-changing half of <see cref="ProcessSmesXml"/>; runs under the SMES gate.</summary>
+    internal void ApplySmes(XDocument doc)
+    {
         try
         {
-            var doc = XDocument.Parse(body);
             var root = doc.Root;
             if (root is null || root.Name.LocalName != "asdexMsg")
             {
@@ -249,7 +294,7 @@ class AsdexBridge
                 double? alt = ParseDouble(altStr);
 
                 var flightId = report.Elements().FirstOrDefault(e => e.Name.LocalName == "flightId");
-                var callsign = flightId?.Elements().FirstOrDefault(e => e.Name.LocalName == "aircraftId")?.Value;
+                var callsign = RealCallsign(flightId?.Elements().FirstOrDefault(e => e.Name.LocalName == "aircraftId")?.Value);
                 var squawk = flightId?.Elements().FirstOrDefault(e => e.Name.LocalName == "mode3ACode")?.Value;
 
                 var info = report.Elements().FirstOrDefault(e => e.Name.LocalName == "flightInfo");
@@ -264,41 +309,23 @@ class AsdexBridge
                 var eramGufi = report.Elements().FirstOrDefault(e => e.Name.LocalName == "enhancedData")
                     ?.Elements().FirstOrDefault(e => e.Name.LocalName == "eramGufi")?.Value;
 
-                // Position-based dedup for unidentified tracks or duplicate squawks.
-                // When an aircraft lacks a proper GUFI, or multiple reports share the same squawk,
-                // position reports can create duplicate tracks. Check for nearby candidates.
-                string effectiveTrackId = trackId;
-                if (eramGufi is null || squawk is not null)
+                // AT and AD number their tracks independently, so an AT report is keyed by its
+                // own track number and nothing else. Only a standalone ADS-B (AD) track may be
+                // folded into it; see FindAdTwin.
+                var track = airportTracks.GetValueOrDefault(trackId);
+                if (track is null)
                 {
-                    var nearbyTrack = FindNearbyTrack(airportTracks, lat, lon, squawk);
-                    if (nearbyTrack is not null)
-                    {
-                        effectiveTrackId = nearbyTrack.TrackId;
-                    }
+                    track = new AsdexTrack { Airport = airport, TrackId = trackId };
+                    var twin = FindAdTwin(airportTracks, lat, lon, squawk, callsign);
+                    if (twin is not null) AbsorbAd(airportTracks, airport, track, twin);
+                    track = airportTracks.GetOrAdd(trackId, track);
                 }
-
-                var track = airportTracks.GetOrAdd(effectiveTrackId,
-                    id => new AsdexTrack { Airport = airport, TrackId = id });
-
-                // If this AT track just gained a callsign, absorb any standalone AD track
-                // with the same callsign (AT+AD dedup — reverse direction of the AD→AT merge below)
-                if (callsign is not null && track.Callsign is null)
+                else if (callsign is not null && track.Callsign is null)
                 {
-                    var adDupe = airportTracks.Values.FirstOrDefault(t =>
-                        t.TrackId != trackId &&
+                    // The AT track just gained a callsign: fold in the AD track of that flight.
+                    var twin = airportTracks.Values.FirstOrDefault(t => t.IsAd &&
                         string.Equals(t.Callsign, callsign, StringComparison.OrdinalIgnoreCase));
-                    if (adDupe is not null)
-                    {
-                        // Absorb enrichment from the AD track
-                        if (adDupe.AircraftType is not null && acType is null) acType = adDupe.AircraftType;
-                        if (adDupe.Squawk is not null && squawk is null) squawk = adDupe.Squawk;
-                        if (adDupe.EramGufi is not null) track.EramGufi = adDupe.EramGufi;
-                        if (adDupe.SfdpsGufi is not null) track.SfdpsGufi = adDupe.SfdpsGufi;
-                        if (adDupe.AdDeparture is not null) track.AdDeparture = adDupe.AdDeparture;
-                        if (adDupe.AdDestination is not null) track.AdDestination = adDupe.AdDestination;
-                        // Remove the now-redundant AD track
-                        airportTracks.TryRemove(adDupe.TrackId, out _);
-                    }
+                    if (twin is not null) AbsorbAd(airportTracks, airport, track, twin);
                 }
 
                 track.MergeFrom(lat, lon, callsign, squawk, acType, tgtType, alt, speed, hdg, eramGufi, wake);
@@ -323,7 +350,7 @@ class AsdexBridge
 
                 var enhanced = report.Elements().FirstOrDefault(e => e.Name.LocalName == "enhancedData");
                 var eramGufi = enhanced?.Elements().FirstOrDefault(e => e.Name.LocalName == "eramGufi")?.Value;
-                var adCallsign = enhanced?.Elements().FirstOrDefault(e => e.Name.LocalName == "callsign")?.Value;
+                var adCallsign = RealCallsign(enhanced?.Elements().FirstOrDefault(e => e.Name.LocalName == "callsign")?.Value);
                 var adAcType = enhanced?.Elements().FirstOrDefault(e => e.Name.LocalName == "aircraftType")?.Value;
                 var sfdpsGufi = enhanced?.Elements().FirstOrDefault(e => e.Name.LocalName == "sfdpsGufi")?.Value;
                 var adDep = enhanced?.Elements().FirstOrDefault(e => e.Name.LocalName == "departureAirport")?.Value;
@@ -338,34 +365,34 @@ class AsdexBridge
                 var adTgtType = report.Elements().FirstOrDefault(e => e.Name.LocalName == "descriptor")
                     ?.Elements().FirstOrDefault(e => e.Name.LocalName == "tot")?.Value;
 
-                // AD and AT reports use different track numbers for the same aircraft.
-                // If an AT track with the same callsign already exists, merge enrichment
-                // data into it instead of creating a duplicate AD-only track.
+                // An AD report names an AD track number. Once that number is linked to an AT
+                // track it stays linked, so the partial reports (no callsign) land on the same
+                // target as the full ones instead of re-creating a standalone track.
+                var linkKey = airport + "|" + trackId;
                 AsdexTrack? track = null;
-                if (adCallsign is not null)
-                {
-                    track = airportTracks.Values.FirstOrDefault(t =>
-                        t.TrackId != trackId &&
+                if (_adLink.TryGetValue(linkKey, out var atId))
+                    track = airportTracks.GetValueOrDefault(atId);
+                if (track is null && adCallsign is not null)
+                    track = airportTracks.Values.FirstOrDefault(t => !t.IsAd &&
                         string.Equals(t.Callsign, adCallsign, StringComparison.OrdinalIgnoreCase));
-                }
-                // Fallback: when an aircraft just turned its transponder on, the AD report
-                // arrives with a callsign before the AT primary track has been tagged. Match
-                // by proximity (same airport, within ~50m) to a nearby untagged AT track.
+                // A transponder just switched on: the AD report has a callsign before the AT
+                // track is tagged. Match it to an untagged AT track within ~50 m.
                 if (track is null && adCallsign is not null)
                 {
-                    track = airportTracks.Values.FirstOrDefault(t =>
-                        t.TrackId != trackId &&
-                        t.Callsign is null &&
+                    track = airportTracks.Values.FirstOrDefault(t => !t.IsAd && t.Callsign is null &&
                         IsClose(t.Latitude, t.Longitude, lat, lon));
-                    if (track is not null)
-                    {
-                        // Adopt AD's callsign onto the AT track
-                        track.Callsign = adCallsign;
-                    }
+                    if (track is not null) track.Callsign = adCallsign;
                 }
+                // A partial report seen before any full one (after a restart): its AT twin is the
+                // track within ~20 m with the same squawk or the same ERAM GUFI.
+                if (track is null && !airportTracks.ContainsKey(AdKey(trackId)) && (adSquawk is not null || eramGufi is not null))
+                    track = airportTracks.Values.FirstOrDefault(t => !t.IsAd &&
+                        Math.Abs(t.Latitude - lat) < 0.00018 && Math.Abs(t.Longitude - lon) < 0.00024 &&
+                        ((adSquawk is not null && t.Squawk == adSquawk) || (eramGufi is not null && t.EramGufi == eramGufi)));
+                var adKey = AdKey(trackId);
                 if (track is not null)
                 {
-                    // Merge enrichment fields into the AT track (position comes from AT reports)
+                    // Enrichment only; position comes from the AT reports.
                     if (adAcType is not null) track.AircraftType = adAcType;
                     if (adSquawk is not null) track.Squawk = adSquawk;
                     if (eramGufi is not null) track.EramGufi = eramGufi;
@@ -373,25 +400,14 @@ class AsdexBridge
                     if (adDep is not null) track.AdDeparture = adDep;
                     if (adDest is not null) track.AdDestination = adDest;
                     track.LastSeen = DateTime.UtcNow;
-                    // Remove any standalone AD track for this ID (now merged into AT)
-                    airportTracks.TryRemove(trackId, out _);
+                    _adLink[linkKey] = track.TrackId;
+                    // A standalone copy of this AD track, from before the link, goes now.
+                    airportTracks.TryRemove(adKey, out _);
                 }
                 else
                 {
-                    // No matching AT track — create/update AD track
-                    // Apply position-based dedup for null-callsign or duplicate-squawk AD reports
-                    string effectiveAdTrackId = trackId;
-                    if (adCallsign is null || adSquawk is not null)
-                    {
-                        var nearbyTrack = FindNearbyTrack(airportTracks, lat, lon, adSquawk);
-                        if (nearbyTrack is not null)
-                        {
-                            effectiveAdTrackId = nearbyTrack.TrackId;
-                        }
-                    }
-
-                    track = airportTracks.GetOrAdd(effectiveAdTrackId,
-                        id => new AsdexTrack { Airport = airport, TrackId = id });
+                    track = airportTracks.GetOrAdd(adKey,
+                        id => new AsdexTrack { Airport = airport, TrackId = id, IsAd = true });
                     track.MergeFrom(lat, lon, adCallsign, adSquawk, adAcType, adTgtType, null, null, null, eramGufi,
                         sfdpsGufi: sfdpsGufi, adDep: adDep, adDest: adDest);
                 }
@@ -555,46 +571,73 @@ class AsdexBridge
         return Math.Abs(aLat - bLat) < maxLatDeg && Math.Abs(aLon - bLon) < maxLonDeg;
     }
 
-    // Position-based deduplication: finds an existing track near the given position.
-    // For unidentified aircraft (no callsign, null GUFI), searches for nearby tracks
-    // regardless of squawk. For identified aircraft with a squawk, searches for nearby
-    // tracks with the same squawk to catch duplicate transponder reports.
-    // Tight 20m range ensures only truly duplicate reports merge, not adjacent aircraft.
-    private static AsdexTrack? FindNearbyTrack(ConcurrentDictionary<string, AsdexTrack> tracks, double lat, double lon, string? squawk)
-    {
-        const double maxLatDeg = 0.00018;  // ~20m latitude (tight threshold for same aircraft only)
-        const double maxLonDeg = 0.00024;  // ~20m longitude
+    /// <summary>
+    /// AT and AD keep separate track numbers in one dictionary, so a standalone AD track is
+    /// stored under <c>AD:{n}</c>. Before that prefix, an AD report merging into an AT track
+    /// removed "its" standalone copy by bare number, which deleted whichever AT track had the
+    /// same number (it came back on its next report a second later).
+    /// </summary>
+    internal static string AdKey(string adTrack) => "AD:" + adTrack;
 
+    // airport|AD track number -> the AT track id it was merged into.
+    private readonly ConcurrentDictionary<string, string> _adLink = new(StringComparer.Ordinal);
+
+    /// <summary>
+    /// A standalone AD track within ~20 m that is this new AT track's ADS-B copy: same
+    /// callsign, same squawk, or both unidentified. <b>Only AD tracks are candidates.</b> This
+    /// used to search AT tracks too and send the report to the nearest one, so a tug at a
+    /// parked aircraft's nose, or two unidentified targets side by side, wrote both into one
+    /// track id: the other stopped updating, was purged 45 s later, and reappeared once they
+    /// separated.
+    /// </summary>
+    private static AsdexTrack? FindAdTwin(ConcurrentDictionary<string, AsdexTrack> tracks,
+        double lat, double lon, string? squawk, string? callsign)
+    {
+        const double maxLatDeg = 0.00018;  // ~20 m
+        const double maxLonDeg = 0.00024;
         AsdexTrack? best = null;
         foreach (var t in tracks.Values)
         {
-            // Position proximity check first (tight range)
-            if (Math.Abs(t.Latitude - lat) >= maxLatDeg || Math.Abs(t.Longitude - lon) >= maxLonDeg)
-                continue;
-
-            // Two dedup scenarios:
-            // 1. If both tracks have no callsign and null GUFI, they're unidentified — merge
-            if (string.IsNullOrEmpty(t.Callsign) && t.EramGufi is null)
-            {
-                if (best is null || t.LastSeen > best.LastSeen)
-                    best = t;
-            }
-            // 2. If both tracks have the same squawk (duplicate transponder), merge
-            else if (squawk is not null && t.Squawk == squawk)
-            {
-                if (best is null || t.LastSeen > best.LastSeen)
-                    best = t;
-            }
+            if (!t.IsAd) continue;
+            if (Math.Abs(t.Latitude - lat) >= maxLatDeg || Math.Abs(t.Longitude - lon) >= maxLonDeg) continue;
+            var same = (callsign is not null && string.Equals(t.Callsign, callsign, StringComparison.OrdinalIgnoreCase))
+                || (squawk is not null && t.Squawk == squawk)
+                || (callsign is null && t.Callsign is null);
+            if (same && (best is null || t.LastSeen > best.LastSeen)) best = t;
         }
         return best;
+    }
+
+    /// <summary>Folds a standalone AD track into an AT track and links its number there.</summary>
+    private void AbsorbAd(ConcurrentDictionary<string, AsdexTrack> tracks, string airport, AsdexTrack at, AsdexTrack ad)
+    {
+        at.Callsign ??= ad.Callsign;
+        at.Squawk ??= ad.Squawk;
+        at.AircraftType ??= ad.AircraftType;
+        at.EramGufi ??= ad.EramGufi;
+        at.SfdpsGufi ??= ad.SfdpsGufi;
+        at.AdDeparture ??= ad.AdDeparture;
+        at.AdDestination ??= ad.AdDestination;
+        tracks.TryRemove(ad.TrackId, out _);
+        _adLink[airport + "|" + ad.TrackId[3..]] = at.TrackId;
     }
 
     // ── Timer callbacks ──────────────────────────────────────────────────────
 
     /// <summary>Called every 1s. Enriches all dirty airports and sends batch updates to connected clients.</summary>
+    // FlushDirty and PurgeStaleTracks run on separate timer threads. Without this a batch
+    // built just before a purge was sent after its "remove", and put the target back on the
+    // scope until the next batch.
+    private readonly object _flushGate = new();
+
     public void FlushDirty()
     {
         if (_dirty.IsEmpty) return;
+        lock (_flushGate) FlushDirtyLocked();
+    }
+
+    private void FlushDirtyLocked()
+    {
 
         foreach (var airport in _dirty.Keys.ToArray())
         {
@@ -632,6 +675,11 @@ class AsdexBridge
     /// <summary>Called every 10s. Removes tracks not seen in 45s and notifies clients.</summary>
     public void PurgeStaleTracks()
     {
+        lock (_flushGate) PurgeStaleTracksLocked();
+    }
+
+    private void PurgeStaleTracksLocked()
+    {
         var cutoff = DateTime.UtcNow.AddSeconds(-45);
         foreach (var (airport, tracks) in _state)
         {
@@ -639,7 +687,13 @@ class AsdexBridge
                               .Select(kv => kv.Key).ToList();
             foreach (var trackId in stale)
             {
-                tracks.TryRemove(trackId, out _);
+                tracks.TryRemove(trackId, out var gone);
+                // A shown id that another live track of the same flight now carries stays on
+                // the scope (see Dedupe), so no "remove" for it.
+                if (gone is not null && IsFlightId(gone)
+                    && _dedupPrimary.TryGetValue(airport + "|" + gone.Callsign, out var shownId) && shownId == trackId
+                    && tracks.Values.Any(o => IsFlightId(o) && string.Equals(o.Callsign, gone.Callsign, StringComparison.OrdinalIgnoreCase)))
+                    continue;
                 GetRecorder(airport)?.RecordRemove(new { airport, trackId }, DateTime.UtcNow);
                 if (_clients.TryGetValue(airport, out var ac))
                 {
@@ -649,6 +703,11 @@ class AsdexBridge
                 }
             }
             if (tracks.IsEmpty) _state.TryRemove(airport, out _);
+        }
+        foreach (var (k, atId) in _adLink)
+        {
+            var bar = k.IndexOf('|');
+            if (!_state.TryGetValue(k[..bar], out var t) || !t.ContainsKey(atId)) _adLink.TryRemove(k, out _);
         }
     }
 
@@ -663,10 +722,13 @@ class AsdexBridge
         }
     }
 
+    /// <summary>The open replay recorders, so shutdown can close every feed's at once.</summary>
+    public IEnumerable<SwimServer.ReplayRecorder> Recorders => _recorders.Values;
+
     /// <summary>Dispose all per-airport replay recorders.</summary>
     public void DisposeRecorders()
     {
-        foreach (var (_, r) in _recorders) r.Dispose();
+        SwimServer.ReplayRecorder.DisposeAll(_recorders.Values, TimeSpan.FromSeconds(2));
     }
 
     // ── WebSocket client management ──────────────────────────────────────────
@@ -775,6 +837,22 @@ class AsdexBridge
         return result;
     }
 
+    /// <summary>
+    /// The raw surface tracks carrying a callsign at one airport, without <see cref="OnEnrich"/>,
+    /// so a squawk read here is what the transponder reported and not one copied in from SFDPS.
+    /// </summary>
+    public List<AsdexTrack> RawTracks(string airport, string callsign)
+    {
+        var result = new List<AsdexTrack>();
+        foreach (var (apt, tracks) in _state)
+        {
+            if (!FdioStrips.SameAirport(apt, airport)) continue;
+            foreach (var t in tracks.Values)
+                if (string.Equals(t.Callsign, callsign, StringComparison.OrdinalIgnoreCase)) result.Add(t);
+        }
+        return result;
+    }
+
     /// <summary>Typed ASDE-X tracks for a callsign — used by the server-rendered text page.</summary>
     public List<AsdexTrack> TracksByCallsign(string callsign)
     {
@@ -790,24 +868,90 @@ class AsdexBridge
     }
 
     /// <summary>
-    /// Deduplicate tracks by callsign — when multiple tracks share the same callsign,
-    /// keep only the one with the most recent LastSeen. Tracks without callsigns are always kept.
+    /// Deduplicate tracks by callsign: when several tracks carry one flight's callsign (a
+    /// radar and an ADS-B track of one aircraft, or a recycled track id still holding an old
+    /// callsign), show one of them.
+    ///
+    /// <para><b>Only a real flight id is a key.</b> ASDE-X labels unidentified targets
+    /// <c>UNKN</c>, and keying on that showed exactly ONE of an airport's unknown targets per
+    /// batch, a different one each second as their LastSeen leapfrogged: every other unknown
+    /// target blinked out and back. Vehicles and unknown target types are never merged either;
+    /// a callsign there is not one aircraft's identity.</para>
+    ///
+    /// <para><b>The shown id is kept between batches.</b> Picking the freshest each time swaps the
+    /// shown track id whenever the tracks report a moment apart, and the scope, which keys on
+    /// track id, draws that as the target vanishing and a new one appearing. The previous id
+    /// stays for as long as that track exists, drawn at the freshest member's position.</para>
     /// </summary>
-    private static IEnumerable<AsdexTrack> DeduplicateByCallsign(ICollection<AsdexTrack> tracks)
+    private IEnumerable<AsdexTrack> DeduplicateByCallsign(ICollection<AsdexTrack> tracks) =>
+        Dedupe(tracks, _dedupPrimary);
+
+    /// <summary>
+    /// A callsign that identifies a flight, or null. <b>ASDE-X sends <c>UNKN</c> for a target
+    /// it has not identified</b>, and every path here that matches tracks by callsign took it
+    /// at face value: when a track gained the callsign UNKN, the AT/AD merge found the OTHER
+    /// track currently labelled UNKN, "absorbed" it as a redundant ADS-B copy and deleted it.
+    /// That track came back on its next report a second later, so the airport's unknown targets
+    /// took turns vanishing. Measured at KDFW: one UNKN at a time, each previous one absent from
+    /// the next batch.
+    /// </summary>
+    internal static string? RealCallsign(string? cs) =>
+        string.IsNullOrWhiteSpace(cs) || string.Equals(cs.Trim(), "UNKN", StringComparison.OrdinalIgnoreCase)
+            ? null : cs;
+
+    // airport|callsign -> the track id shown last time.
+    private readonly ConcurrentDictionary<string, string> _dedupPrimary = new(StringComparer.OrdinalIgnoreCase);
+
+    internal static bool IsFlightId(AsdexTrack t) =>
+        !string.IsNullOrWhiteSpace(t.Callsign)
+        && !string.Equals(t.Callsign, "UNKN", StringComparison.OrdinalIgnoreCase)
+        && !string.Equals(t.TargetType, "vehicle", StringComparison.OrdinalIgnoreCase)
+        && !string.Equals(t.TargetType, "unknown", StringComparison.OrdinalIgnoreCase);
+
+    internal static List<AsdexTrack> Dedupe(ICollection<AsdexTrack> tracks, ConcurrentDictionary<string, string> primary)
     {
-        var seen = new Dictionary<string, AsdexTrack>(StringComparer.OrdinalIgnoreCase);
-        var noCallsign = new List<AsdexTrack>();
+        // Bounded: entries for this airport whose callsign is gone are dropped below; the cap
+        // is a backstop.
+        if (primary.Count > 20000) primary.Clear();
+        var groups = new Dictionary<string, List<AsdexTrack>>(StringComparer.OrdinalIgnoreCase);
+        var result = new List<AsdexTrack>(tracks.Count);
         foreach (var t in tracks)
         {
-            if (string.IsNullOrEmpty(t.Callsign))
-            {
-                noCallsign.Add(t);
-                continue;
-            }
-            if (!seen.TryGetValue(t.Callsign, out var existing) || t.LastSeen > existing.LastSeen)
-                seen[t.Callsign] = t;
+            if (!IsFlightId(t)) { result.Add(t); continue; }
+            var k = t.Airport + "|" + t.Callsign;
+            if (!groups.TryGetValue(k, out var g)) groups[k] = g = new List<AsdexTrack>(1);
+            g.Add(t);
         }
-        return seen.Values.Concat(noCallsign);
+        var ids = new HashSet<string>(tracks.Select(t => t.TrackId), StringComparer.Ordinal);
+        foreach (var (k, g) in groups)
+        {
+            var fresh = g[0];
+            foreach (var t in g) if (t.LastSeen > fresh.LastSeen) fresh = t;
+            // The shown id is kept for as long as the flight has any live track, drawn at the
+            // freshest member's position. ASDE-X sends several AT track numbers for one
+            // aircraft (live: five for RPA4409 at KDCA, three for DAL1716 at KORD), takes turns
+            // reporting on them, and starts new ones for an aircraft it already tracks; any
+            // change of the shown id draws on the scope as the target vanishing and a new one
+            // appearing. A lone track is remembered too, so a later duplicate cannot take over.
+            var shown = fresh;
+            if (primary.TryGetValue(k, out var prevId) && prevId != fresh.TrackId)
+            {
+                var prev = g.FirstOrDefault(t => t.TrackId == prevId);
+                if (prev is not null) shown = prev.DrawnAt(fresh);
+                // The shown track was purged; keep its id unless another target now holds it.
+                else if (!ids.Contains(prevId)) shown = fresh.DrawnAt(fresh, prevId);
+            }
+            primary[k] = shown.TrackId;
+            result.Add(shown);
+        }
+        if (tracks.Count > 0)
+        {
+            var prefix = tracks.First().Airport + "|";
+            foreach (var k in primary.Keys)
+                if (k.StartsWith(prefix, StringComparison.OrdinalIgnoreCase) && !groups.ContainsKey(k))
+                    primary.TryRemove(k, out _);
+        }
+        return result;
     }
 }
 
@@ -821,6 +965,8 @@ class AsdexTrack
     public string? Squawk { get; set; }
     public string? AircraftType { get; set; }
     public string? TargetType { get; set; }   // "aircraft", "vehicle", "unknown"
+    /// <summary>A standalone ADS-B (AD) track, keyed <c>AD:{n}</c>; see AsdexBridge.AdKey.</summary>
+    public bool IsAd { get; init; }
     public string? WakeCategory { get; set; }   // RECAT: A-F (from SMES flightInfo/wake)
     public double Latitude { get; set; }
     public double Longitude { get; set; }
@@ -832,6 +978,20 @@ class AsdexTrack
 
     // Previous position used to derive heading when SMES doesn't provide it (unknowns/primaries)
     private double? _prevLat, _prevLon;
+
+    /// <summary>A copy of this track (same id and identity) at <paramref name="at"/>'s position
+    /// and age: one aircraft's face drawn where its freshest duplicate track says it is.</summary>
+    internal AsdexTrack DrawnAt(AsdexTrack at, string? asId = null)
+    {
+        var c = (AsdexTrack)MemberwiseClone();
+        if (asId is not null) c.TrackId = asId;
+        c.Latitude = at.Latitude; c.Longitude = at.Longitude;
+        c.AltitudeFeet = at.AltitudeFeet ?? AltitudeFeet;
+        c.SpeedKts = at.SpeedKts ?? SpeedKts;
+        c.HeadingDegrees = at.HeadingDegrees ?? HeadingDegrees;
+        c.LastSeen = at.LastSeen;
+        return c;
+    }
     private const double MinMovementMeters = 2.0;  // below this, position noise dominates
 
     // From AD enhanced data (ADS-B reports)

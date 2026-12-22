@@ -1,79 +1,194 @@
 <!DOCTYPE html>
-<html lang="en">
+<html lang="en" data-sim>
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>Airport demand</title>
+<title>Airport demand / GDP</title>
 <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='75' font-size='75'>📊</text></svg>">
 <link rel="stylesheet" href="/shared/common.css">
 <link rel="stylesheet" href="/tfm/demand.css">
 <link rel="stylesheet" href="/shared/frame.css">
 <link rel="stylesheet" href="/shared/aptnav.css">
+<script src="/shared/live.js"></script>
 </head>
 <body class="dm-page">
-<header>
-    <a class="nav-home" href="/">&larr; HOME</a>
-    <h1 id="title">DEMAND</h1>
-    <span class="header-label" id="aptname"></span>
-    <span id="status">&nbsp;</span>
-</header>
-<nav class="aptnav" id="aptnav" hidden></nav>
-
-<form class="dm-bar" id="form">
-    <label for="apt">AIRPORT <input id="apt" autocomplete="off" spellcheck="false" placeholder="ATL"></label>
-    <label for="hours">AHEAD
-        <select id="hours">
-            <option value="3">3 h</option>
-            <option value="6" selected>6 h</option>
-            <option value="9">9 h</option>
-            <option value="12">12 h</option>
-        </select>
-    </label>
-    <label for="back">BEHIND
-        <select id="back">
-            <option value="0">0 h</option>
-            <option value="1" selected>1 h</option>
-            <option value="2">2 h</option>
-        </select>
-    </label>
-    <label for="binsz">BINS
-        <select id="binsz">
-            <option value="15" selected>15 min</option>
-            <option value="60">hourly</option>
-        </select>
-    </label>
-    <label for="src">RATE
+<!-- FSM desktop: the Bar Graph, Flight List and GDT Setup windows (FSM 2012 refresher). Our
+     controls live in the windows' own menus and dialogs. -->
+<div class="fsm-dlg" id="dlgOpen" hidden>
+  <div class="fsm-wt">Open Data Set</div>
+  <form id="form" class="fsm-dbody">
+    <label for="apt">Airport <input id="apt" autocomplete="off" spellcheck="false" placeholder="ATL"></label>
+    <label for="hours">Hours Ahead
+        <select id="hours"><option value="3">3</option><option value="6" selected>6</option><option value="9">9</option><option value="12">12</option><option value="24">24</option></select></label>
+    <label for="back">Hours Behind
+        <select id="back"><option value="0">0</option><option value="1" selected>1</option><option value="2">2</option></select></label>
+    <div class="fsm-dbtns"><button type="submit">OK</button><button type="button" data-close>Cancel</button></div>
+  </form>
+</div>
+<div class="fsm-dlg" id="dlgRates" hidden>
+  <div class="fsm-wt">Rates</div>
+  <div class="fsm-dbody">
+    <label for="src">Rate Source
         <select id="src">
-            <option value="auto" selected>auto</option>
-            <option value="tfms">TFMS</option>
+            <option value="auto" selected>Auto (TFMS, TFDM, TBFM)</option>
+            <option value="tfms">TFMS airport configuration</option>
             <option value="tfdm">TFDM</option>
             <option value="tbfm">TBFM</option>
-            <option value="custom">what-if</option>
+            <option value="custom">What-if</option>
         </select>
     </label>
     <label class="whatif" id="whatif" hidden>AAR <input id="cAar" type="number" min="1" max="300"> ADR <input id="cAdr" type="number" min="1" max="300"></label>
-    <button type="submit">GO</button>
-</form>
-
-<div class="dm-strip" id="strip"></div>
-
-<div class="dm-chart">
-    <div class="dm-h">ARRIVALS <span id="arrNote"></span></div>
-    <div class="dm-svg" id="arrChart"></div>
+    <div class="dm-strip" id="strip"></div>
+    <div class="fsm-dbtns"><button type="button" data-close>Close</button></div>
+  </div>
 </div>
-<div class="dm-chart">
-    <div class="dm-h">DEPARTURES <span id="depNote"></span></div>
-    <div class="dm-svg" id="depChart"></div>
+<div class="fsm-dlg fsm-help" id="dlgHelp" hidden>
+  <div class="fsm-wt">Help</div>
+  <div class="fsm-dbody">
+    <div class="dm-note" id="note"></div>
+    <p class="dm-note">GDT Setup models a GDP by rationing by schedule (simplified) or a ground stop
+    over the same live arrivals. It is a model on SWIM data, not an FSM run, and nothing is sent anywhere.</p>
+    <div class="fsm-dbtns"><button type="button" data-close>Close</button></div>
+  </div>
 </div>
+<div class="fsm-menu" id="fsmMenu" hidden></div>
 
-<div class="dm-legend" id="legend"></div>
+<!-- The FSM main window (FSM 2018 training material, Figures of the main window with and
+     without a data set): menu bar, toolbar, element buttons and the Connected Servers line. -->
+<section class="fsm-win fsm-main" id="fsmMain">
+    <div class="fsm-wt">FSM</div>
+    <div class="fsm-mb" data-menus="mfile mview reports alerts utilities window help"></div>
+    <div class="fsm-tb fsm-maintb">
+        <button type="button" id="mbOpen">Open Data Set</button><button type="button" id="mbMap" disabled title="No map data on this feed">Map</button><button type="button" id="mbSearch" disabled>Search By Callsign</button><button type="button" id="mbGdt" disabled>GDT Mode</button><button type="button" id="mbIpm" disabled title="Not modeled">IPM Mode</button><button type="button" id="mbUpdate" disabled>Update</button><button type="button" id="mbEcr" disabled title="Not modeled">ECR</button>
+    </div>
+    <div class="fsm-tb fsm-elems" id="mbElems" hidden></div>
+    <div class="fsm-status" id="mbStatus">Connected Servers: SWIM (TFMS, TFDM, TBFM)</div>
+</section>
+<div class="fsm-dlg" id="dlgSearch" hidden>
+  <div class="fsm-wt">Search By Callsign</div>
+  <form id="formSearch" class="fsm-dbody">
+    <label for="sCs">Callsign <input id="sCs" autocomplete="off" spellcheck="false"></label>
+    <label for="sOrig">Origin Airport <input id="sOrig" autocomplete="off" spellcheck="false"></label>
+    <div class="dm-note" id="sMsg"></div>
+    <div class="fsm-dbtns"><button type="submit">OK</button><button type="button" data-close>Cancel</button></div>
+  </form>
+</div>
+<section class="fsm-win fsm-tl" id="tl" hidden></section>
 
-<div class="dm-list" id="list" hidden></div>
+<!-- One FSM-style bar graph window: toolbar (15/30/60), breakdown tabs, then the graphs. -->
+<section class="fsm-win">
+    <div class="fsm-wt" id="fsmWt">Bar Graph</div>
+    <div class="fsm-mb" data-menus="file view bargraph display help"></div>
+    <div class="fsm-tb">
+        <button type="button" class="fsm-ic" id="tbSave" title="Save" aria-label="Save"><svg width="14" height="14" viewBox="0 0 14 14" aria-hidden="true"><path d="M1 1h10l2 2v10H1z" fill="#2a3a8a"/><rect x="3" y="1" width="7" height="4" fill="#ddd"/><rect x="3" y="8" width="8" height="5" fill="#fff"/></svg></button><button type="button" class="fsm-ic" id="tbPrint" title="Print" aria-label="Print"><svg width="14" height="14" viewBox="0 0 14 14" aria-hidden="true"><rect x="3" y="1" width="8" height="4" fill="#fff" stroke="#333"/><rect x="1" y="5" width="12" height="5" fill="#777" stroke="#333"/><rect x="3" y="8" width="8" height="5" fill="#fff" stroke="#333"/></svg></button>
+        <span class="fsm-bins" id="bins">
+            <button type="button" data-min="15">15</button><button type="button" data-min="30">30</button><button type="button" data-min="60">60</button>
+        </span>
+        <!-- Arrivals / departures is ours (the real toolbar has no such control): View menu only. -->
+        <span class="fsm-dirs" id="dirs" hidden>
+            <button type="button" data-dir="a">ARR</button><button type="button" data-dir="d">DEP</button><button type="button" data-dir="ad">BOTH</button>
+        </span>
+    </div>
+    <div class="fsm-tabs" id="tabs"></div>
+    <div class="fsm-graph" id="graphA">
+        <div class="fsm-title" id="titleA"></div>
+        <div class="dm-svg" id="arrChart"></div>
+        <div class="fsm-sub" id="arrNote"></div>
+    </div>
+    <div class="fsm-graph" id="graphD">
+        <div class="fsm-title" id="titleD"></div>
+        <div class="dm-svg" id="depChart"></div>
+        <div class="fsm-sub" id="depNote"></div>
+    </div>
+    <div class="dm-legend" id="legend"></div>
+    <div class="fsm-status" id="status">&nbsp;</div>
+</section>
 
-<div class="note dm-note" id="note"></div>
+<section class="fsm-win fsm-fl" id="list" hidden></section>
+
+<!-- GDP modeler: RBS over the same live arrivals. -->
+<section class="gdp" id="gdp">
+  <!-- Laid out as FSM's GDT Setup window (2012 FSM refresher): title bar, toolbar with the
+       Model button, program type, then the Parameters and Scope groups. -->
+  <div class="fsm-win gdt-win">
+    <div class="fsm-wt" id="gdtWt">GDT Setup</div>
+    <div class="fsm-mb" data-menus="file view help"></div>
+    <form id="gdpForm">
+    <div class="fsm-tb gdt-tb">
+        <button type="submit">Model</button>
+        <button type="button" id="gClear">Clear Model</button>
+        <label class="gdt-pt" for="gType">Program Type
+            <select id="gType"><option value="gdp">GDP - DAS</option><option value="gs">GS</option><option value="afp">AFP - DAS</option></select></label>
+        <span class="gdt-sub" id="gSub" hidden></span>
+    </div>
+    <div class="gdt-body">
+      <fieldset><legend>Parameters</legend>
+        <label for="gFca" class="afp-only" hidden title="The FEA or FCA the program controls: TFMS areas whose window has not ended">FCA <select id="gFca"></select></label>
+        <label for="gStart">Program Start <input id="gStart" placeholder="HHMM" maxlength="5" size="5"></label>
+        <label for="gEnd">Program End <input id="gEnd" placeholder="HHMM" maxlength="5" size="5"></label>
+        <label for="gStmts" class="gs-only" hidden title="Late start or variable release: up to four HHMM-HHMM statements; a flight in several is released at the latest end">Statements <input id="gStmts" placeholder="1400-1500,1400-1530" size="20"></label>
+        <label for="gRates" class="gdp-only">Program Rate <input id="gRates" placeholder="30/30/36" size="14" title="One rate, or one per hour separated by / or comma. 0 is a stop."></label>
+        <label class="gdp-only" for="gAfter">Rate After Program <input id="gAfter" type="number" min="1" max="300" title="Arrival rate after the program ends (default: the AAR)"></label>
+        <label class="gdp-only" for="gPop" title="Pop-up factor: slots per hour held back for flights not yet in the data, one value or one per hour (FSM subtracts it from the program rate)">Pop-up Factor <input id="gPop" placeholder="0" size="8"></label>
+        <label class="gdp-only" for="gCeil">Delay Limit <input id="gCeil" type="number" min="0" max="1440" placeholder="none"></label>
+      </fieldset>
+      <fieldset><legend>Scope</legend>
+        <label for="gScope">Select By
+            <select id="gScope">
+                <option value="all">All</option>
+                <option value="ctr">Centers</option>
+                <option value="dist" class="gdp-only no-afp">Distance</option>
+            </select>
+        </label>
+        <label id="gCtrL" hidden title="For a ground stop, departure airports may be listed too">Centers - Origin, Non-Exempt <input id="gCtr" placeholder="ZNY ZDC ZBW" size="18" spellcheck="false"></label>
+        <label for="gExArr" class="afp-only" hidden title="Arrival airports whose flights are exempt (FSM C.4 input m)">Exempt Arr Airports <input id="gExArr" placeholder="none" size="14" spellcheck="false"></label>
+        <label id="gDistL" hidden>Distance <input id="gDist" type="number" min="50" max="3000" step="50" value="1000"> nm</label>
+        <label for="gPlus" title="Flights departing before now plus this many minutes are exempt">Exempt All Flights Departing Within <input id="gPlus" type="number" min="0" max="240" value="45"> Minutes</label>
+      </fieldset>
+      <!-- FSM 2012 refresher p. 10: "Include Only Options", Arrival Fix and Aircraft Type lists
+           and a Carrier (Major) field, each ALL by default. -->
+      <fieldset><legend>Include Only Options</legend>
+        <label for="gAfix" class="no-afp">Arrival Fix <select id="gAfix"><option>ALL</option></select></label>
+        <label for="gAcType">Aircraft Type <select id="gAcType"><option value="ALL">ALL</option><option value="JET">Jet Only</option><option value="PROP">Prop Only</option></select></label>
+        <label for="gCarrier">Carrier (Major) <input id="gCarrier" value="ALL" size="6" spellcheck="false" title="Three-letter ICAO carrier, or ALL"></label>
+      </fieldset>
+    </div>
+    </form>
+    <div class="gdp-ctrs" id="gCtrs"></div>
+  </div>
+    <div id="gdpOut" hidden>
+        <div class="dm-strip" id="gStats"></div>
+        <section class="fsm-win">
+            <div class="fsm-graph">
+                <div class="fsm-title" id="gTitle"></div>
+                <div class="dm-svg" id="gChart"></div>
+                <div class="fsm-sub" id="gNote"></div>
+            </div>
+            <div class="dm-legend" id="gLegend"></div>
+        </section>
+        <div class="gdp-cols">
+            <div class="gdp-adv">
+                <div class="gdp-sh"><span id="gAdvT">ADVISORY (PROPOSED, DRAFT)</span> <button type="button" id="gCopy">COPY</button></div>
+                <pre id="gAdv"></pre>
+            </div>
+            <div class="gdp-flts">
+                <div class="gdp-sh">FLIGHTS <span id="gFltNote"></span>
+                    <select id="gFltFilter">
+                        <option value="ctl">controlled</option>
+                        <option value="all">all in program</option>
+                        <option value="ex">exempt</option>
+                    </select>
+                </div>
+                <div class="gdp-tbl" id="gFlts"></div>
+            </div>
+        </div>
+    </div>
+</section>
 
 <script src="/shared/airport-names.js"></script>
-<script src="/shared/aptnav.js"></script>
+<script src="/shared/ws-embed.js"></script>
+<script src="/tfm/fsm-flightlist.js"></script>
+<script src="/tfm/fsm-timeline.js"></script>
 <script src="/tfm/demand.js"></script>
 <script src="/idle-timer.js"></script>
 <script src="/shared/frame.js"></script>

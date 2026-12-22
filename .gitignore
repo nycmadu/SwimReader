@@ -58,12 +58,16 @@ flight-cache/
 holdbar-map/
 ilm.json
 nasr-data/
+airspace-cache/
 node_modules/
 obj/
 pct-snap.log
 pct.json
 publish/
 replay/
+# Derived from replay: heatmap caches and the POET Map flown-track index
+heatmap-cache/
+flown-tracks/
 secrets.json
 stars-profiles/
 tools/SwimReader.SfdpsExplorer/tfdm*/
@@ -106,3 +110,11 @@ memory/
 # Stray build/work tree that collected captured SWIM flight history. Recorded SWIM data is
 # never committed — that would be redistributing FAA data (see the LADD/TOS note in CLAUDE.md).
 tools/SfdpsERAM/
+faa-routes/
+
+## FDIO strip font (vFSP Printer.ttf, no license statement; copied to the server by hand)
+tools/SwimServer/wwwroot/fdio/fonts/*.ttf
+
+## Scratch captures that once got committed at the repo root
+*_check.json
+*ref_pct_sample*.txt

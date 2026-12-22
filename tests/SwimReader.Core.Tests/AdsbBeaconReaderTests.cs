@@ -140,4 +140,63 @@ public class AdsbBeaconReaderTests
 
         Assert.Equal("DAL1663", Str(fp, "Callsign"));
     }
+
+    private static TrackPositionEvent Return(string trackNum, string? squawk, int? modeS, int alt) => new()
+    {
+        Timestamp = DateTime.UtcNow,
+        Source = "TAIS",
+        Position = new GeoPosition(38.95, -77.45),
+        TrackNumber = trackNum,
+        Squawk = squawk,
+        ModeSCode = modeS,
+        AltitudeFeet = alt,
+        Facility = Facility,
+    };
+
+    private static bool HasAltitude(JsonElement e) =>
+        e.TryGetProperty("Altitude", out var v) && v.ValueKind == JsonValueKind.Object;
+
+    [Fact]
+    public void PrimaryReturnWithZeroAltitudeIsSentWithNoAltitude()
+    {
+        // TAIS reports a primary-only return with reportedAltitude 0. Sent as a real 0 ft,
+        // DGScope's PrimaryOnly test failed and F1 drew an LDB reading "000".
+        var a = NewAdapter();
+        var primary = Return("4211", null, null, 0);
+        Assert.False(HasAltitude(Parse(a.ConvertTrack(primary))));
+
+        var noCode = Return("4212", "0000", null, 0);
+        Assert.False(HasAltitude(Parse(a.ConvertTrack(noCode))));
+    }
+
+    [Fact]
+    public void TransponderTargetAtZeroAltitudeKeepsIt()
+    {
+        var a = NewAdapter();
+        var beacon = Return("4213", "1200", null, 0);
+        Assert.True(HasAltitude(Parse(a.ConvertTrack(beacon))));
+
+        var modeS = Return("4214", null, 0xA1B2C3, 0);
+        Assert.True(HasAltitude(Parse(a.ConvertTrack(modeS))));
+    }
+
+    private static TrackPositionEvent WithAdsb(TrackPositionEvent t, bool adsb) => new()
+    {
+        Timestamp = t.Timestamp, Source = t.Source, Position = t.Position, TrackNumber = t.TrackNumber,
+        Squawk = t.Squawk, ModeSCode = t.ModeSCode, AltitudeFeet = t.AltitudeFeet, Facility = t.Facility,
+        IsAdsb = adsb,
+    };
+
+    [Fact]
+    public void TaisAdsbFlagReachesTheScopeAndIsOmittedWhenAbsent()
+    {
+        // The STARS ADS-B indicators (TI 6191.409 Rev 30 Fig. 2-20) read the TAIS <adsb> flag.
+        var a = NewAdapter();
+        var on = WithAdsb(Return("4215", "4523", 0xA1B2C4, 5000), true);
+        Assert.True(Parse(a.ConvertTrack(on)).GetProperty("Adsb").GetBoolean());
+        var off = WithAdsb(Return("4216", "4524", 0xA1B2C5, 5000), false);
+        Assert.False(Parse(a.ConvertTrack(off)).GetProperty("Adsb").GetBoolean());
+        var none = Return("4217", "4525", 0xA1B2C6, 5000);
+        Assert.False(Parse(a.ConvertTrack(none)).TryGetProperty("Adsb", out _));
+    }
 }

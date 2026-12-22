@@ -11,6 +11,7 @@
 <link rel="stylesheet" href="/shared/common.css?v=3">
 <link rel="stylesheet" href="/home/home.css?v=14">
 <script defer src="/shared/frame.js?v=4"></script>
+<script src="/shared/live.js"></script>
 </head>
 <body>
 
@@ -37,168 +38,157 @@
         <button type="submit">TRACK</button>
     </form>
 
+    <!-- Cards carry data-src: the wwwroot directory (or dir/file stem) the page lives in, which
+         home.js asks /api/pages/updated about for each card's "updated" line. -->
+
     <section class="group">
-        <h2 class="group-title">EN ROUTE</h2>
+        <h2 class="group-title">SCOPES</h2>
         <div class="grid">
-            <a class="card" href="/eram">
-                <div class="title">ERAM SCOPE</div>
-                <div class="desc">En route&ndash;style radar scope</div>
+            <a class="card" href="/eram" data-src="eram">
+                <div class="title">ERAM</div>
+                <div class="desc">En route center radar for any ARTCC sector</div>
                 <div class="count" id="eramCount"></div>
+                <div class="updated"></div>
             </a>
-            <a class="card" href="/nas">
-                <div class="title">NAS MAP <span class="wip">WIP</span></div>
-                <div class="desc">Every target in the country &mdash; en route, terminal and surface, fused</div>
+            <a class="card" href="/stars" data-src="stars">
+                <div class="title">STARS</div>
+                <div class="desc">Terminal approach radar for any TRACON</div>
+                <div class="updated"></div>
             </a>
-            <a class="card" href="/flight-table">
-                <div class="title">FLIGHT TABLE</div>
-                <div class="desc">Searchable flights with full plan and event history</div>
-            </a>
-            <a class="card" href="/track">
-                <div class="title">TRACK A FLIGHT</div>
-                <div class="desc">Follow one callsign across every feed &mdash; mobile friendly</div>
-            </a>
-            <a class="card" href="/sectors">
-                <div class="title">SECTORS</div>
-                <div class="desc">Live sector activity and track counts by ARTCC</div>
-                <div class="count" id="sectorsCount"></div>
-            </a>
-        </div>
-    </section>
-
-    <section class="group">
-        <h2 class="group-title">TRAFFIC FLOW</h2>
-        <div class="grid">
-            <a class="card" href="/tfm">
-                <div class="title">TFM</div>
-                <div class="desc">Traffic management initiatives and flight data</div>
-                <div class="count" id="tfmCount"></div>
-            </a>
-            <!-- Hidden for now (overlaps ROUTE FINDER / sector loading). Restore if it gains a unique view.
-            <a class="card" href="/tfm/route">
-                <div class="title">ROUTE VIEWER</div>
-                <div class="desc">Trace a route fix-by-fix through sectors</div>
-            </a>
-            -->
-            <a class="card" href="/tfm/sectors">
-                <div class="title">NAS MONITOR</div>
-                <div class="desc">Predicted sector and center load by quarter hour, TSD style</div>
-            </a>
-            <a class="card" href="/tfm/tsd">
-                <div class="title">TSD</div>
-                <div class="desc">Traffic Situation Display: the TFMS scope, menus and dialogs, on live SWIM traffic</div>
-            </a>
-            <a class="card" href="/tfm/flow">
-                <div class="title">FLOW ADVISORY</div>
-                <div class="desc">Flow-constrained areas and active restrictions</div>
-            </a>
-            <a class="card" href="/tfm/demand">
-                <div class="title">DEMAND</div>
-                <div class="desc">Airport arrival and departure demand against the AAR/ADR, by quarter hour</div>
-            </a>
-            <a class="card" href="/tfdm/queue">
-                <div class="title">DEP QUEUE</div>
-                <div class="desc">TFDM departure queues by runway, flights at the gate, measured taxi-out</div>
-            </a>
-            <a class="card" href="/tfm/aptc">
-                <div class="title">APTC</div>
-                <div class="desc">Airport configuration — AAR/ADR, runways, weather</div>
-            </a>
-            <a class="card" href="/tbfm">
-                <div class="title">TBFM</div>
-                <div class="desc">Time-based metering — arrival holds, meter points and arcs</div>
-                <div class="count" id="tbfmCount"></div>
-            </a>
-            <a class="card" href="/edct">
-                <div class="title">EDCT</div>
-                <div class="desc">Assigned departure times from ground stops &amp; delay programs</div>
-                <div class="count" id="edctCount"></div>
-            </a>
-        </div>
-    </section>
-
-    <section class="group">
-        <h2 class="group-title">TERMINAL</h2>
-        <div class="grid">
-            <a class="card" href="/stars">
-                <div class="title">STARS SCOPE</div>
-                <div class="desc">Standard Terminal Automation Replacement System (TRACON Scope)</div>
-            </a>
-            <!-- Hidden for now (non-functional). Restore when ready.
-            <a class="card" href="/dscope/">
-                <div class="title">STARS SCOPE V2 <span class="wip">DO NOT USE</span></div>
-                <div class="desc">Non-functional</div>
-            </a>
-            -->
-            <a class="card" href="/asdex">
-                <div class="title">ASDE-X SCOPE</div>
-                <div class="desc">Live airport surface movement radar</div>
+            <a class="card" href="/asdex" data-src="asdex">
+                <div class="title">ASDE-X</div>
+                <div class="desc">Airport surface radar: runways, taxiways and ramps</div>
                 <div class="count" id="asdexCount"></div>
+                <div class="updated"></div>
             </a>
-            <a class="card" href="/tfdm">
-                <div class="title">TFDM</div>
-                <div class="desc">Surface &amp; departure boards — off-block, TSAT, runway, taxi</div>
-                <div class="count" id="tfdmCount"></div>
+            <a class="card" href="/eram/edst" data-src="edst">
+                <div class="title">EDST</div>
+                <div class="desc">ERAM D-side aircraft and departure lists, conflict probe and GPD</div>
+                <div class="updated"></div>
             </a>
-            <!-- Hidden for now. The /dstars feed itself stays live for DGScope clients.
-            <a class="card" href="/dstars">
-                <div class="title">dSTARS FEED</div>
-                <div class="desc">DGScope ScopeServer feed — connect a client</div>
+            <a class="card" href="/tfm/ws" data-src="tfmws">
+                <div class="title">TMU WORKSTATION</div>
+                <div class="desc">TSD, FSM, TBFM, TFDM, EDST, FDIO and the TFM reports, as windows on one desktop</div>
+                <div class="updated"></div>
+            </a>
+        </div>
+    </section>
+
+    <section class="group">
+        <h2 class="group-title">FLIGHTS</h2>
+        <div class="grid">
+            <a class="card" href="/track" data-src="track">
+                <div class="title">TRACK A FLIGHT</div>
+                <div class="desc">One callsign across every feed, phone friendly</div>
+                <div class="updated"></div>
+            </a>
+            <a class="card" href="/flight-table" data-src="flight-table">
+                <div class="title">FLIGHT TABLE</div>
+                <div class="desc">Searchable flights with full plan, event history and SimBrief</div>
+                <div class="updated"></div>
+            </a>
+            <a class="card" href="/nas" data-src="nas">
+                <div class="title">NAS MAP <span class="wip">WIP</span></div>
+                <div class="desc">Every target in the country, en route, terminal and surface, fused</div>
+                <div class="updated"></div>
+            </a>
+            <a class="card" href="/sectors" data-src="sectors">
+                <div class="title">SECTORS</div>
+                <div class="desc">Active ERAM sectors and their track counts, per center</div>
+                <div class="updated"></div>
+            </a>
+            <a class="card" href="/dispatch" data-src="dispatch">
+                <div class="title">ROUTE FINDER</div>
+                <div class="desc">Real filed routes between two airports, into SimBrief</div>
+                <div class="updated"></div>
+            </a>
+            <a class="card" href="/heatmap" data-src="heatmap">
+                <div class="title">TRAFFIC HEATMAP</div>
+                <div class="desc">Every recorded position at a STARS, ASDE-X or ERAM facility</div>
+                <div class="updated"></div>
+            </a>
+            <a class="card" href="/incidents" data-src="incidents">
+                <div class="title">INCIDENT ARCHIVE</div>
+                <div class="desc">Save and replay a callsign or airport window</div>
+                <div class="updated"></div>
+            </a>
+        </div>
+    </section>
+
+    <section class="group">
+        <h2 class="group-title">AIRPORTS &amp; WEATHER</h2>
+        <div class="grid">
+            <a class="card" href="/airport" data-src="airport">
+                <div class="title">AIRPORT OPS</div>
+                <div class="desc">Wind, runways, conditions and D-ATIS for one field</div>
+                <div class="updated"></div>
+            </a>
+            <a class="card" href="/itws" data-src="itws">
+                <div class="title">ITWS</div>
+                <div class="desc">Terminal weather: winds, microbursts, storms</div>
+                <div class="count" id="itwsCount"></div>
+                <div class="updated"></div>
+            </a>
+            <a class="card" href="/tdls" data-src="tdls">
+                <div class="title">TDLS</div>
+                <div class="desc">Datalink clearances and tower departures, live or any past day</div>
+                <div class="count" id="tdlsCount"></div>
+                <div class="updated"></div>
+            </a>
+            <a class="card" href="/fdio" data-src="fdio">
+                <div class="title">FDIO</div>
+                <div class="desc">Flight strip printer and FDIO terminal for a tower, TRACON or sector</div>
+                <div class="updated"></div>
+            </a>
+            <!-- IDS shelved 2026-12-21 (code kept, see docs/fidelity/ids.md). To restore:
+            <a class="card" href="/ids" data-src="ids">
+                <div class="title">IDS</div>
+                <div class="desc">Tower information display: ATIS, weather, runways, TMIs and notices</div>
+                <div class="updated"></div>
             </a>
             -->
-            <a class="card" href="/tdls">
-                <div class="title">TDLS</div>
-                <div class="desc">Datalink clearances (CPDLC) and tower departures — live, or any past day</div>
-                <div class="count" id="tdlsCount"></div>
-            </a>
-            <a class="card" href="/scratchpads">
-                <div class="title">SCRATCHPADS</div>
-                <div class="desc">Every TAIS track's scratchpads, gate/runway, owner + filed route</div>
-            </a>
         </div>
     </section>
 
     <section class="group">
-        <h2 class="group-title">WEATHER</h2>
+        <h2 class="group-title">RESEARCH</h2>
         <div class="grid">
-            <a class="card" href="/airport">
-                <div class="title">AIRPORT OPS</div>
-                <div class="desc">Airport wind, runways and current conditions</div>
-            </a>
-            <a class="card" href="/itws">
-                <div class="title">ITWS</div>
-                <div class="desc">Terminal weather — winds, microbursts, storms, lightning</div>
-                <div class="count" id="itwsCount"></div>
-            </a>
-        </div>
-    </section>
-
-    <section class="group">
-        <h2 class="group-title">TOOLS</h2>
-        <div class="grid">
-            <a class="card" href="/dispatch">
-                <div class="title">ROUTE FINDER</div>
-                <div class="desc">Real filed routes between any two airports, grouped by how often they're flown → SimBrief</div>
-            </a>
-            <a class="card" href="/heatmap">
-                <div class="title">TRAFFIC HEATMAP</div>
-                <div class="desc">Every recorded position at a STARS, ASDE-X or ERAM facility, colored inbound / outbound / helicopter or by altitude</div>
-            </a>
-            <a class="card" href="/incidents">
-                <div class="title">INCIDENT ARCHIVE</div>
-                <div class="desc">Permanently save + replay a callsign/airport window (ERAM, ASDE-X, STARS, flight plan)</div>
-            </a>
-            <a class="card" href="/aircraft">
-                <div class="title">AIRCRAFT DB</div>
-                <div class="desc">Browse airframes — registration, ICAO&nbsp;24, SELCAL, operator, type</div>
-            </a>
-            <a class="card" href="/airlines">
+            <a class="card" href="/airlines" data-src="airlines">
                 <div class="title">AIRLINE RESEARCH</div>
-                <div class="desc">US Part 121 carriers — route network, fleet utilization, tail tracking &amp; ops intel</div>
+                <div class="desc">US carriers: route network, fleet utilization, tails</div>
+                <div class="updated"></div>
+            </a>
+            <a class="card" href="/airports" data-src="airports">
+                <div class="title">AIRPORT RESEARCH</div>
+                <div class="desc">One airport, every carrier: routes, fleet mix, hub banks</div>
+                <div class="updated"></div>
+            </a>
+            <a class="card" href="/aircraft" data-src="aircraft">
+                <div class="title">AIRCRAFT DB</div>
+                <div class="desc">Airframes: registration, ICAO 24, SELCAL, operator, type</div>
+                <div class="updated"></div>
+            </a>
+            <a class="card" href="/scratchpads" data-src="scratchpads">
+                <div class="title">SCRATCHPADS</div>
+                <div class="desc">Every STARS track&rsquo;s scratchpads and their history</div>
+                <div class="updated"></div>
             </a>
             <a class="card" href="/api-docs/">
                 <div class="title">API</div>
-                <div class="desc">Every JSON endpoint behind these pages, with parameters, and a button to try each one</div>
+                <div class="desc">Every JSON endpoint behind these pages, with a button to try each</div>
             </a>
+            <!-- Hidden: the same data now lives in a more realistic tool. Routes stay up, so old
+                 links still work; restore a card here if one turns out to be missed.
+                 /dsp/{apt}    DSP tower screen             -> TMU WORKSTATION (DSP)
+                 /tfm          TFMS flight list             -> FLIGHT TABLE, TRACK A FLIGHT
+                 /tfm/flow     FCAs and restrictions        -> TSD FEA/FCA and Reroute menus
+                 /tfm/aptc     airport config, AAR/ADR      -> TFDM Airport Configuration, demand graph
+                 /edct         EDCT list                    -> EDCT COMPLIANCE, TBFM airport demand
+                 TSD, TBFM, TFDM, RMT, ADVISORIES, METERING REPORT, EDCT COMPLIANCE,
+                 POST-OPS, DIVERSION RECOVERY: all open from the TMU WORKSTATION's menus, and
+                 their own URLs still work (/tfm/tsd, /tbfm, /tfdm, /tfm/rmt, ...). EDST is an
+                 ERAM position tool, not TFM, so it has its own card beside ERAM.
+                 Hidden earlier: /tfm/route, /dscope/, /dstars, /tais (STARS shows the same tracks) -->
         </div>
     </section>
 
@@ -237,8 +227,8 @@
     <div style="margin-top:4px;color:#b06060;">NOT FOR OPERATIONAL USE — for situational awareness and reference only.</div>
 </footer>
 
-<script src="/home/home.js?v=18"></script>
+<script src="/home/home.js?v=21"></script>
 <script src="/idle-timer.js?v=3"></script>
-<script src="/shared/disclaimer.js?v=3"></script>
+<script src="/shared/disclaimer.js?v=4"></script>
 </body>
 </html>

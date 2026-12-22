@@ -52,6 +52,11 @@ partial class TfmsBridge
     public long FiCount;
     public bool Connected;
 
+    // GDP / GS / AFP / CTOP / reroute / general advisories, rendered as ATCSCC advisory text.
+    public readonly TmiAdvisories Advisories = new();
+    // Which Flow Information message kinds this queue actually delivers.
+    public readonly FiInventory Inventory = new();
+
     // Raw XML element discovery (for investigating available TFMS fields)
     private readonly ConcurrentDictionary<string, string> _elementPaths = new();
     private int _rawSampleCount = 0;
@@ -74,7 +79,7 @@ partial class TfmsBridge
             Console.WriteLine("[TFMS] No credentials configured — TFMS disabled");
             return;
         }
-        var receivers = SolaceTuning.Receivers("TFMS_FLOWS", 2);
+        var receivers = SolaceTuning.Receivers("TFMS_FLOWS", 3);
         FeedHealth.Register("TFMS", receivers);
         for (int i = 0; i < receivers; i++)
         {
@@ -466,6 +471,7 @@ partial class TfmsBridge
         // ETD/ETA
         DateTime? routeEtd = null;
         var etd = routeData.Elements().FirstOrDefault(e => e.Name.LocalName == "etd");
+        NoteTimeType(flight, etd, true);
         if (etd is not null)
         {
             var tv = etd.Attribute("timeValue")?.Value;
@@ -477,6 +483,7 @@ partial class TfmsBridge
         }
 
         var eta = routeData.Elements().FirstOrDefault(e => e.Name.LocalName == "eta");
+        NoteTimeType(flight, eta, false);
         if (eta is not null)
         {
             var tv = eta.Attribute("timeValue")?.Value;
@@ -681,9 +688,30 @@ partial class TfmsBridge
             setter(flight, t);
     }
 
+    /// <summary>
+    /// Every value seen in a type attribute on an etd/eta element ("etd:ACTUAL", "eta:(none)"),
+    /// so the vocabulary can be read off the live feed before anything maps it to FSM's ETD/ETA
+    /// prefixes (ADL spec v14.1 items 7 and 10). Served at /api/tfms/time-types.
+    /// </summary>
+    public static readonly ConcurrentDictionary<string, long> TimeTypeValues = new(StringComparer.Ordinal);
+
+    internal static void NoteTimeType(TfmsFlight flight, XElement? el, bool etd)
+    {
+        if (el is null) return;
+        var a = el.Attributes().FirstOrDefault(x => x.Name.LocalName != "timeValue"
+                                                    && x.Name.LocalName.EndsWith("Type", StringComparison.OrdinalIgnoreCase));
+        var v = a?.Value.Trim();
+        var key = (etd ? "etd" : "eta") + ":" + (a is null ? "(none)" : a.Name.LocalName + "=" + v);
+        if (TimeTypeValues.Count < 200 || TimeTypeValues.ContainsKey(key))
+            TimeTypeValues.AddOrUpdate(key, 1, (_, n) => n + 1);
+        if (string.IsNullOrEmpty(v)) return;
+        if (etd) flight.EtdType = v; else flight.EtaType = v;
+    }
+
     private static void SetTimeAttr(XElement parent, string elemName, string attrName, ref TfmsFlight flight, Action<TfmsFlight, DateTime> setter)
     {
         var el = parent.Elements().FirstOrDefault(e => e.Name.LocalName == elemName);
+        if (elemName is "etd" or "eta") NoteTimeType(flight, el, elemName == "etd");
         var val = el?.Attribute(attrName)?.Value ?? el?.Value;
         if (val is not null && DateTime.TryParse(val, null, DateTimeStyles.AdjustToUniversal, out var t))
             setter(flight, t);
@@ -885,6 +913,11 @@ partial class TfmsBridge
     {
         var msgType = msg.Attribute("msgType")?.Value;
         var sourceTs = msg.Attribute("sourceTimeStamp")?.Value;
+
+        var fiNow = DateTime.UtcNow;
+        Inventory.Note(msg, fiNow);
+        try { Advisories.Ingest(msg, fiNow); }
+        catch (Exception ex) { Console.WriteLine($"[TFMS] advisory parse failed ({msgType}): {ex.Message}"); }
 
         // Element discovery: capture unique XML paths from first 500 fiMessages.
         // Stored under "fiMessage:<msgType>" raw samples and into _elementPaths.
@@ -1370,6 +1403,19 @@ partial class TfmsBridge
         };
     }
 
+    /// <summary>Every flow area held now, live or not (FcaHistory records them).</summary>
+    public IReadOnlyCollection<TfmsFca> AllFcas() => _fcas.Values.ToList();
+
+    /// <summary>Flights TFMS lists in an area's TMI, 0 when none.</summary>
+    public int FcaFlightCount(string fcaId) => _tmis.TryGetValue(fcaId, out var t) ? t.Flights.Count : 0;
+
+    /// <summary>The restrictions in force now, as held (the TSD's restriction overlay places them).</summary>
+    public List<TfmsRestriction> ActiveRestrictions()
+    {
+        var now = DateTime.UtcNow;
+        return _restrictions.Values.Where(r => r.ActiveAt(now)).ToList();
+    }
+
     public object GetRestrictions(bool activeOnly = true)
     {
         var now = DateTime.UtcNow;
@@ -1395,6 +1441,21 @@ partial class TfmsBridge
                 _fcas.TryRemove(kv.Key, out _);
         foreach (var kv in _restrictions)
             if ((kv.Value.Stop ?? kv.Value.LastSeen) < cut) _restrictions.TryRemove(kv.Key, out _);
+    }
+
+    /// <summary>
+    /// The FCA (not an FEA: an FEA restricts nothing) whose TMI flight list holds this callsign,
+    /// for telling an AFP's EDCT from an airport program's. Null when none does. The lists are
+    /// keyed by callsign; a handful of FCAs are live at once, so this is a few lookups.
+    /// </summary>
+    public string? FcaFor(string callsign)
+    {
+        if (string.IsNullOrEmpty(callsign)) return null;
+        foreach (var (id, t) in _tmis)
+            if (t.Flights.ContainsKey(callsign)
+                && _fcas.TryGetValue(id, out var f) && string.Equals(f.Type, "FCA", StringComparison.OrdinalIgnoreCase))
+                return id;
+        return null;
     }
 
     public object? GetTmi(string fcaId)
@@ -1597,6 +1658,10 @@ class TfmsFlight
 
     // Status & aircraft
     public string? FlightStatus { get; set; }
+    /// <summary>Type attribute TFMS sent on the last etd / eta element (e.g. etdType), raw.
+    /// Its vocabulary has not been checked live; see TfmsBridge.TimeTypeValues.</summary>
+    public string? EtdType { get; set; }
+    public string? EtaType { get; set; }
     public string? AircraftModel { get; set; }
     public string? SpecialAircraftQualifier { get; set; }
     public string? AircraftEngineClass { get; set; }

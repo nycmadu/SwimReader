@@ -1,0 +1,88 @@
+<!DOCTYPE html>
+<html lang="en" data-sim>
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>EDCT compliance</title>
+<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='75' font-size='75'>✅</text></svg>">
+<link rel="stylesheet" href="/shared/common.css">
+<link rel="stylesheet" href="/tfm/demand.css">
+<link rel="stylesheet" href="/tfm/compliance.css">
+<link rel="stylesheet" href="/shared/frame.css">
+</head>
+<body class="dm-page cp-page">
+<!-- RT-FSA is a web application (RT-FSA 9.0 User's Guide, Figures 1, 4 and 7): a white page with
+     the "Real-Time FSA" banner, a bulleted report menu down the left, the report on the right.
+     No ATCSCC seal or site buttons are drawn. -->
+<div class="rt-banner"><span>Real-Time FSA</span></div>
+<div class="rt-body">
+<ul class="rt-menu" id="menu">
+    <li><a href="#" data-view="report">Compliance</a></li>
+    <li><a href="#" data-view="summary">Compliance Summary</a></li>
+    <li class="rt-gap"><a href="#" data-act="text">Text Version</a></li>
+    <li><a href="#" data-act="workbook">Workbook CSV</a></li>
+    <li><a href="#" data-act="lookup">Lookup Flight</a></li>
+    <li><a href="#" data-view="admin">Site Administration</a></li>
+    <li><a href="#" data-view="main">Back to main menu</a></li>
+    <li><a href="#" data-view="help">Help</a></li>
+    <li class="rt-adl" id="status">&nbsp;</li>
+</ul>
+<main class="rt-main">
+<form class="rt-admin" id="form" hidden>
+    <h2 class="rt-h">Site Administration</h2>
+    <p class="rt-p">Report options for this browser. RT-FSA keeps the compliance window here; the other filters are ours.</p>
+    <label for="days">Report Days
+        <select id="days">
+            <option value="1" selected>today (UTC)</option>
+            <option value="2">2 days</option>
+            <option value="3">3 days</option>
+            <option value="7">7 days</option>
+            <option value="14">14 days</option>
+            <option value="30">30 days</option>
+            <option value="90">90 days</option>
+        </select>
+    </label>
+    <label for="apt" title="Destination airport, or an FCA id for an AFP">Element <input id="apt" class="id" autocomplete="off" spellcheck="false" placeholder="any"></label>
+    <label for="dep">Origin <input id="dep" class="id" autocomplete="off" spellcheck="false" placeholder="any"></label>
+    <label for="dctr">DCenter <input id="dctr" class="id" autocomplete="off" spellcheck="false" placeholder="any"></label>
+    <label for="carrier">Carrier <input id="carrier" class="id" autocomplete="off" spellcheck="false" placeholder="any"></label>
+    <label for="early" title="Minutes before the CTD a departure may be and still comply">Compliance Window &minus;<input id="early" type="number" min="0" max="120" value="5"></label>
+    <label for="late" title="Minutes after the CTD a departure may be and still comply">+<input id="late" type="number" min="0" max="120" value="5"></label>
+    <button type="submit">Submit</button>
+    <button type="button" id="clear">Reset</button>
+</form>
+<div class="rt-help" id="help" hidden>
+    <h2 class="rt-h">Help</h2>
+    <div class="rt-help-text">
+    Follows RT-FSA 9.0's Compliance Report (its rules are unchanged from 8.4). A flight under a
+    <b>GDP or AFP</b> complies if it took off within the window of the <b>CTD it held when it
+    departed</b>, default (&minus;5,5) minutes, compared to the whole minute. A flight under a
+    <b>ground stop</b> complies if it took off at or after the CTD the stop gave it (the stop's end
+    plus one minute), with no late bound, even after an airline substitution moved its CTD, as long
+    as the new CTD stayed inside the stop; an EDCT update, blanket or a substitution outside the stop
+    is measured on that CTD with the window and still shows <b>GS</b> under Control Action.
+    Left out, as RT-FSA leaves them out: international departures, flights with a data anomaly (here:
+    the departure time changed after it was received), and flights that never departed or departed
+    with no departure time. <b>Control Action is inferred</b>: GS when the CTD equals the end of a
+    TFMS ground stop advisory for the destination plus a minute, AFP when TFMS lists the flight under
+    an FCA, else GDP. <b>Element</b> is the FCA for an AFP, else the destination.
+    <b>Non-Compliance Reason</b> takes RT-FSA's five reasons with comments, facility id and initials;
+    entries are never edited, the last one entered is shown. Not possible from the feeds: FCA Arrival
+    Compliance (no CTA), Cancels That Flew, and the CTD-before-PGTD check. Early is usually an airport
+    releasing a flight it should have held; late mixes airline delay with local initiatives at the
+    origin. History starts when this recorder was deployed; flights are recorded about 20 minutes
+    after they depart, and today's departed flights show at once. Reloads every 2&frac12; minutes.
+</div>
+</div>
+<div id="sumHead"></div>
+<div class="dm-strip" id="strip"></div>
+<div id="content"><div class="dm-note">Loading…</div></div>
+</main>
+</div>
+
+<script src="/tfm/compliance.js"></script>
+<script src="/idle-timer.js?v=3"></script>
+<script src="/shared/frame.js"></script>
+<script src="/shared/disclaimer.js?v=4"></script>
+</body>
+</html>

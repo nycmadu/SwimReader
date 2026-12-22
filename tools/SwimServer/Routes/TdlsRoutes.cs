@@ -13,7 +13,7 @@ static class TdlsRoutes
         app.MapGet("/tdls", async (HttpContext c) =>
         {
             c.Response.ContentType = "text/html";
-            await c.Response.SendFileAsync(Path.Combine(ctx.WebRootPath, "tdls", "directory.html"));
+            await AssetVersion.ServePage(c, ctx.WebRootPath, "tdls/directory.html");
         });
 
         // The separate history page is folded into /tdls (LIVE / HISTORY toggle). Old links land there
@@ -133,11 +133,16 @@ static class TdlsRoutes
             }
         });
 
+        // The clearance delivery position (vTDLS-style replica). Both forms BEFORE /tdls/{airport}.
+        // Stamped like /fdio so a returning browser picks up changed js/css.
+        app.MapGet("/tdls/position", (HttpContext c) => PositionPage(c, ctx));
+        app.MapGet("/tdls/{airport:regex(^[A-Za-z0-9]+$)}/position", (HttpContext c, string airport) => PositionPage(c, ctx));
+
         // Airport detail page
         app.MapGet("/tdls/{airport:regex(^[A-Za-z0-9]+$)}", async (HttpContext c, string airport) =>
         {
             c.Response.ContentType = "text/html";
-            await c.Response.SendFileAsync(Path.Combine(ctx.WebRootPath, "tdls", "airport.html"));
+            await AssetVersion.ServePage(c, ctx.WebRootPath, "tdls/airport.html");
         });
 
         // REST: directory + airport detail + per-aircraft messages
@@ -146,5 +151,21 @@ static class TdlsRoutes
             Results.Json(ctx.Tdls.GetAirport(airport.ToUpperInvariant(), LaddService.Reveal(http)), ctx.JsonOpts));
         app.MapGet("/api/tdls/{airport}/{aircraftId}", (string airport, string aircraftId, HttpContext http) =>
             Results.Json(ctx.Tdls.GetAircraftMessages(airport.ToUpperInvariant(), aircraftId.ToUpperInvariant(), LaddService.Reveal(http)), ctx.JsonOpts));
+    }
+
+    static async Task PositionPage(HttpContext c, ServerContext ctx)
+    {
+        var dir = Path.Combine(ctx.WebRootPath, "tdls");
+        var html = await File.ReadAllTextAsync(Path.Combine(dir, "position.html"));
+        long ver = 0;
+        foreach (var d in new[] { dir, Path.Combine(ctx.WebRootPath, "shared") })
+        {
+            if (!Directory.Exists(d)) continue;
+            foreach (var f in Directory.EnumerateFiles(d).Where(f => f.EndsWith(".js") || f.EndsWith(".css")))
+                ver = Math.Max(ver, File.GetLastWriteTimeUtc(f).Ticks);
+        }
+        c.Response.Headers.CacheControl = "no-cache";
+        c.Response.ContentType = "text/html";
+        await c.Response.WriteAsync(AssetVersion.Stamp(html, ver));
     }
 }

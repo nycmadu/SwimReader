@@ -15,7 +15,7 @@ using SwimServer;
 /// Three TDES root element types:
 ///   TDLSCSPMessage            — CPDLC clearance datalink (PDC/DCL)
 ///   TowerDepartureEventMessage — gate, taxi, takeoff event times
-///   DATISData                  — D-ATIS (ignored, airport-level)
+///   DATISData                  — D-ATIS, handed to <see cref="Datis"/> (airport-level)
 /// </summary>
 class TdlsBridge
 {
@@ -31,21 +31,29 @@ class TdlsBridge
     /// <summary>If set, every incoming message is appended to a daily JSONL file under this dir.</summary>
     public string? HistoryDir { get; set; }
 
+    /// <summary>Where <c>DATISData</c> goes. Null = ignored, as before.</summary>
+    public DatisStore? Datis { get; set; }
+
     public TdlsBridge(JsonSerializerOptions jsonOpts) => _jsonOpts = jsonOpts;
 
     // ── Message processing ─────────────────────────────────────────────────────
 
     /// <summary>Called by AsdexBridge for non-SMES messages.</summary>
-    public void ProcessMessage(string topic, string body)
-    {
-        if (!topic.StartsWith("TDES/", StringComparison.OrdinalIgnoreCase)) return;
+    public void ProcessMessage(string topic, string body) => Prepare(topic, body)?.Invoke();
 
+    /// <summary>Parses outside the TDES gate; returns the state update to run under it.</summary>
+    public Action? Prepare(string topic, string body)
+    {
+        if (!topic.StartsWith("TDES/", StringComparison.OrdinalIgnoreCase)) return null;
+        var root = AsdexBridge.ParseXml(body, "TDLS")?.Root;
+        if (root is null) return null;
+        return () => Apply(root, topic);
+    }
+
+    private void Apply(XElement root, string topic)
+    {
         try
         {
-            var doc = XDocument.Parse(body);
-            var root = doc.Root;
-            if (root is null) return;
-
             var rootName = root.Name.LocalName;
             switch (rootName)
             {
@@ -55,7 +63,9 @@ class TdlsBridge
                 case "TowerDepartureEventMessage":
                     ProcessDeparture(root);
                     break;
-                    // DATISData — airport-level, skip
+                case "DATISData":
+                    Datis?.Process(root, topic);
+                    break;
             }
         }
         catch (Exception ex)
@@ -375,6 +385,23 @@ class TdlsBridge
             }
         }
         return best is null ? null : (best.Gate, best.TakeoffRunway, best.TakeoffTime ?? best.TaxiTime ?? best.Time);
+    }
+
+    /// <summary>This callsign's TDLS messages at this airport (ICAO or FAA id), copied, for the
+    /// FDIO strip's PDC beacon code (<see cref="FdioStrips.PdcBeacon"/>).</summary>
+    public List<FdioStrips.TdlsMsg> MessagesFor(string? airport, string? callsign)
+    {
+        var outp = new List<FdioStrips.TdlsMsg>();
+        if (string.IsNullOrEmpty(airport) || string.IsNullOrEmpty(callsign)) return outp;
+        var apt = airport.Trim().ToUpperInvariant();
+        ConcurrentDictionary<string, TdlsAircraft>? aircraft = null;
+        foreach (var k in new[] { apt, "K" + apt, apt.Length == 4 ? apt[1..] : apt })
+            if (_state.TryGetValue(k, out aircraft)) break;
+        if (aircraft is null || !aircraft.TryGetValue(callsign, out var ac)) return outp;
+        lock (ac.Messages)
+            foreach (var m in ac.Messages)
+                outp.Add(new FdioStrips.TdlsMsg(m.Type, m.Time, m.BeaconCode, m.DataBody, m.Destination, m.TakeoffTime));
+        return outp;
     }
 
     // ── REST helpers ───────────────────────────────────────────────────────────
