@@ -61,6 +61,7 @@ date hold the same material.)
 | KML Sector Boundaries (legacy — see FAVs above) | [`kml-sectors.md`](docs/notes/kml-sectors.md) |
 | TBFM metering → ERAM STA / DELAY RDBs (needs its own subscription) | [`tbfm.md`](docs/notes/tbfm.md) |
 | Airport demand vs capacity (`/tfm/demand`) | [`tfm-demand-fsm.md`](docs/notes/tfm-demand-fsm.md) |
+| Demand vs. capacity after the fact (`/tfm/review`) | [`demand-review.md`](docs/notes/demand-review.md) |
 | Sector load (`/tfm/sectors`) | [`sector-load.md`](docs/notes/sector-load.md) |
 | ATCSCC advisories (`/tfm/advisories`) | [`atcscc-advisories.md`](docs/notes/atcscc-advisories.md) |
 | EDST lists (`/eram/edst`) | [`edst.md`](docs/notes/edst.md) |
@@ -69,6 +70,7 @@ date hold the same material.)
 | D-ATIS (`DatisStore`, `/api/datis`) | [`datis.md`](docs/notes/datis.md) |
 | APDS runway visual range and ISMC link status | [`apds-rvr-ismc.md`](docs/notes/apds-rvr-ismc.md) |
 | ITWS: only PHL has the alerting products (queue subscription, not a bug) | [`itws.md`](docs/notes/itws.md) |
+| NOTAMs from SWIM (`NotamBridge`, `/api/notams`, EDST NOTAMS view) | [`notams.md`](docs/notes/notams.md) |
 | Airline intel: per-fleet utilization, destinations and routes | [`airline-intel.md`](docs/notes/airline-intel.md) |
 | Airport research (`/airports`) | [`airport-research.md`](docs/notes/airport-research.md) |
 | POET Map flown tracks, from the ERAM replay recording | [`poet-map.md`](docs/notes/poet-map.md) |
@@ -81,6 +83,7 @@ date hold the same material.)
 | API Reference (`/api-docs`) | [`api-reference.md`](docs/notes/api-reference.md) |
 | Installable app: PWA + Android shell (`mobile/`) | [`pwa-android.md`](docs/notes/pwa-android.md) |
 | Deployment on the Raspberry Pi: host, services, auto-deploy, logging, Cloudflare | [`deployment-pi.md`](docs/notes/deployment-pi.md) |
+| Moving to the PC server: checklist, and why no x64 build is needed | [`server-move.md`](docs/notes/server-move.md) |
 | Replay recording and playback: storage, crash safety, seek, pacing, the replay clock | [`replay.md`](docs/notes/replay.md) |
 
 ## Architecture Overview
@@ -381,8 +384,8 @@ dotnet build tools/SwimServer
 Frontend module tests (node 20+, no dependencies): `npm run test:js` runs `tests/js/*.test.js`
 with node's own runner, also in CI. They cover the pure modules that load in node
 (`eram/stca.js`, `tbfm/tgui-model.js`, `tfdm/taxi-seq.js`, `shared/datis-parse.js`,
-`tdls/pdc-parse.js`, `shared/auto-offset.js`, `ids/ids-model.js`, `eram/toolbar-model.js`, `asdex/targets.js`, `stars/emergency.js`, `stars/intrail.js`, `stars/history.js`, `tsd/tcf.js`,
-`tsd/runway-layout.js`, `edst/templates.js`, `tsd/overlays.js`, `tfm/poet-map.js`, `tfm/poet-mapov.js`, `tfm/poet-model.js`, `tfm/gif.js`);
+`tdls/pdc-parse.js`, `shared/auto-offset.js`, `ids/ids-model.js`, `eram/toolbar-model.js`, `asdex/targets.js`, `stars/emergency.js`, `stars/intrail.js`, `stars/history.js`, `stars/maps.js`, `tsd/tcf.js`,
+`tsd/runway-layout.js`, `edst/templates.js`, `edst/reroute.js`, `tsd/overlays.js`, `tfm/poet-map.js`, `tfm/poet-mapov.js`, `tfm/poet-model.js`, `tfm/gif.js`);
 `tests/js/load.js` loads one the way a page does and returns its global. A new pure module
 gets a test file there.
 

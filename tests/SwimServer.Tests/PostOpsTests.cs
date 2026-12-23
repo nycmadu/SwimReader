@@ -58,7 +58,7 @@ public class PostOpsTests
         rec.Observe(new[] { S(etd: T0.AddMinutes(5), eta: T0.AddMinutes(130)) }, T0);
         rec.Observe(new[] { S(origDep: T0, origArr: T0.AddMinutes(120), etd: T0.AddMinutes(9)) }, T0.AddMinutes(1));
         rec.Observe(new[] { S(off: T0.AddMinutes(10), fix: "HOBTT", hold: true) }, T0.AddMinutes(2));
-        var done = rec.TakeSettled(T0.AddMinutes(30));
+        var done = rec.TakeSettled(T0.AddMinutes(181));   // an hour past the planned arrival
         var f = Assert.Single(done);
         Assert.Equal(T0, f.PlanOff);
         Assert.Equal(T0.AddMinutes(120), f.PlanOn);
@@ -94,6 +94,72 @@ public class PostOpsTests
         Assert.Equal(T0, f.Edct);
         Assert.True(f.Nrp);
         Assert.Equal(T0.AddMinutes(3), f.Off);
+    }
+
+    [Fact]
+    public void ALandedFlightTfmsKeepsSendingIsWrittenOnce()
+    {
+        string dir = TempDir(), cache = TempDir();
+        var rec = new PostOpsRecorder(dir, null);
+        var on = T0.AddMinutes(100);
+        for (int m = 100; m < 400; m++) rec.Tick(new[] { S(off: T0, on: on) }, T0.AddMinutes(m));
+        rec.SavePending(cache);
+        rec = new PostOpsRecorder(dir, null);   // a restart remembers it too
+        rec.LoadPending(cache);
+        for (int m = 400; m < 430; m++) rec.Tick(new[] { S(off: T0, on: on.AddMinutes(1)) }, T0.AddMinutes(m));
+        Assert.Single(File.ReadAllLines(Path.Combine(dir, "2026-12-20.jsonl")));
+
+        // The same callsign and city pair later in the day is another leg.
+        rec.Tick(new[] { S(off: T0.AddMinutes(420), on: T0.AddMinutes(520)) }, T0.AddMinutes(540));
+        Assert.Equal(2, File.ReadAllLines(Path.Combine(dir, "2026-12-20.jsonl")).Length);
+        Assert.Equal(2, rec.Read(rec.Days(7)).Count());
+    }
+
+    [Fact]
+    public void AnAirborneLegOutlivesTfmsSilenceAfterARestart()
+    {
+        string dir = TempDir(), cache = TempDir();
+        var rec = new PostOpsRecorder(dir, null);
+        rec.Tick(new[] { S(off: T0, origDep: T0, origArr: T0.AddMinutes(150)) }, T0.AddMinutes(5));
+        rec.SavePending(cache);
+        rec = new PostOpsRecorder(dir, null);
+        rec.LoadPending(cache);
+        rec.Tick(Array.Empty<PostOpsSample>(), T0.AddMinutes(60));   // TFMS has not sent it again yet
+        Assert.Empty(rec.Days(7));
+        rec.Tick(new[] { S(off: T0, on: T0.AddMinutes(155), fix: "HOBTT") }, T0.AddMinutes(175));
+        var f = Assert.Single(rec.Read(rec.Days(7)));
+        Assert.Equal(T0.AddMinutes(155), f.On);
+        Assert.Equal("CHPPR", f.FixFirst);
+    }
+
+    [Fact]
+    public void ALegClosedWithoutItsArrivalGetsItWhenTheLandingComes()
+    {
+        var dir = TempDir();
+        var rec = new PostOpsRecorder(dir, null);
+        rec.Tick(new[] { S(off: T0, origDep: T0, origArr: T0.AddMinutes(60)) }, T0);
+        rec.Tick(Array.Empty<PostOpsSample>(), T0.AddMinutes(125));   // an hour past the plan: given up
+        Assert.Null(Assert.Single(rec.Read(rec.Days(7))).On);
+        rec.Tick(new[] { S(off: T0) }, T0.AddMinutes(130));
+        for (int m = 180; m < 300; m++) rec.Tick(new[] { S(off: T0, on: T0.AddMinutes(170)) }, T0.AddMinutes(m));
+        Assert.Equal(2, File.ReadAllLines(Path.Combine(dir, "2026-12-20.jsonl")).Length);
+        var f = Assert.Single(rec.Read(rec.Days(7)));
+        Assert.Equal(T0.AddMinutes(170), f.On);
+        Assert.Equal(T0.AddMinutes(60), f.PlanOn);
+    }
+
+    [Fact]
+    public void RepeatedCopiesOnFileReadAsOneLegAndTheFirstWins()
+    {
+        var dir = TempDir();
+        var copies = Enumerable.Range(0, 40).Select(i => System.Text.Json.JsonSerializer.Serialize(new PostOpsFlight
+        {
+            Aid = "DAL123", Dep = "BOS", Arr = "ATL", First = T0.AddMinutes(i), Last = T0.AddMinutes(i),
+            Off = T0, On = T0.AddMinutes(100), FixFirst = i == 0 ? "CHPPR" : "HOBTT", FixLast = "HOBTT",
+        }, PostOpsRecorder.Json));
+        File.WriteAllLines(Path.Combine(dir, "2026-12-20.jsonl"), copies);
+        var rec = new PostOpsRecorder(dir, null);
+        Assert.Equal("CHPPR", Assert.Single(rec.Read(rec.Days(7))).FixFirst);
     }
 
     [Fact]
@@ -246,5 +312,22 @@ public class PostOpsTests
         Assert.Null(b.CenterAt(40, -88));
         Assert.Equal(new[] { "ZAA", "ZBB" }, b.CentersAlong(new List<(double, double)> { (32, -89), (32, -81) }));
         Assert.InRange(ArtccBounds.PathNm(new List<(double, double)> { (32, -89), (33, -89) }), 59.9, 60.1);
+    }
+
+    [Theory]
+    [InlineData("KDEN", null, true)]
+    [InlineData("DEN", null, true)]
+    [InlineData("ATL,DEN", null, true)]
+    [InlineData("ATL", null, false)]
+    [InlineData(null, "UAL1", true)]
+    [InlineData(null, "UAL2", false)]
+    [InlineData(null, null, true)]
+    public void MayMatch_OnlyTurnsDownLinesThatCannotMatch(string? arr, string? aid, bool want)
+    {
+        var f = new PostOpsFlight { Aid = "UAL1", Dep = "IAD", Arr = "DEN" };
+        var line = System.Text.Json.JsonSerializer.Serialize(f, PostOpsRecorder.Json);
+        var q = new PostOpsReport.Query(null, arr, null, null, aid, null, null, null, null);
+        Assert.Equal(want, PostOpsReport.MayMatch(line, q));
+        Assert.True(PostOpsReport.MayMatch(line, q) || !PostOpsReport.Matches(f, q));
     }
 }

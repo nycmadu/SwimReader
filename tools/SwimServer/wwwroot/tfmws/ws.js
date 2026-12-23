@@ -69,7 +69,7 @@
             name: 'TBFM Arrival Board', kind: 'x', w: 1000, h: 700, ask: 'apt',
             url: p => '/tbfm/' + lid(p.apt).toLowerCase(),
             title: p => `TBFM ${lid(p.apt)} Arrivals`,
-            match: /^\/tbfm\/(?!center|report|tsd)[a-z0-9]{3,4}\/?$/i,
+            match: /^\/tbfm\/(?!center|report|accuracy|tsd)[a-z0-9]{3,4}\/?$/i,
         },
         tfdm: {
             name: 'TFDM Surface Manager', kind: 'x', w: 1200, h: 760, ask: 'apt',
@@ -107,6 +107,8 @@
         advzy: { name: 'ATCSCC Advisories', kind: 'web', w: 900, h: 680, url: () => '/tfm/advisories', match: /^\/tfm\/advisories/ },
         rtfsa: { name: 'RT-FSA', kind: 'web', w: 1000, h: 700, url: () => '/tfm/compliance', match: /^\/tfm\/compliance/ },
         report: { name: 'Metering Report', kind: 'web', w: 1000, h: 700, url: () => '/tbfm/report', match: /^\/tbfm\/(.+\/)?report/ },
+        accuracy: { name: 'Prediction Accuracy', kind: 'web', w: 1000, h: 700, url: () => '/tbfm/accuracy', match: /^\/tbfm\/(.+\/)?accuracy/ },
+        review: { name: 'Demand vs. Capacity Review', kind: 'web', w: 1000, h: 740, url: () => '/tfm/review', match: /^\/tfm\/review/ },
         prd: { name: 'Preferred Route Check', kind: 'web', w: 980, h: 680, url: () => '/tfm/prd', match: /^\/tfm\/prd/ },
         // POET is a Windows program (POET v2.2 User Guide p. 3: poet.exe, a desktop shortcut), not
         // a web page: its own window, titled as Figure 3's main window, with no browser around it.
@@ -403,10 +405,12 @@
             shield.hidden = true;
             window.removeEventListener('pointermove', mv);
             window.removeEventListener('pointerup', up);
+            window.removeEventListener('pointercancel', up);
             if (moved) save();
         };
         window.addEventListener('pointermove', mv);
         window.addEventListener('pointerup', up);
+        window.addEventListener('pointercancel', up);   // a touch the browser took over: drop the shield
     }
 
     // ── Menus (GNOME panel menus and the window menu) ───────────────────────
@@ -492,7 +496,7 @@
     }
     if (!D) document.querySelectorAll('.pmenu').forEach(b => {
         b.addEventListener('click', e => { e.stopPropagation(); openPanelMenu(b); });
-        b.addEventListener('pointerenter', () => { if (menuOwner && menuOwner.classList.contains('pmenu') && menuOwner !== b) openPanelMenu(b); });
+        b.addEventListener('pointerenter', e => { if (e.pointerType !== 'touch' && menuOwner && menuOwner.classList.contains('pmenu') && menuOwner !== b) openPanelMenu(b); });
     });
     document.addEventListener('pointerdown', e => { if (!e.target.closest('.gmenu') && !e.target.closest('.pmenu') && !e.target.closest('.bm')) hideMenu(); });
     window.addEventListener('blur', () => {
@@ -531,6 +535,8 @@
                 ['ATCSCC Advisories', () => launch('advzy')],
                 ['RT-FSA', () => launch('rtfsa')],
                 ['Metering Report', () => launch('report')],
+                ['Prediction Accuracy', () => launch('accuracy')],
+                ['Demand vs. Capacity Review', () => launch('review')],
                 ['Preferred Route Check', () => launch('prd')],
                 ['Post-Ops (POET)', () => launch('poet')],
                 ['Diversion Recovery', () => launch('dvrec')],
@@ -733,7 +739,7 @@
     function paramsFor(appKey, u) {
         const p = {};
         const m = u.pathname.match(/^\/(?:tbfm|tfdm|tdls|ids|dsp)\/([a-z0-9]{3,4})(?:\/|$)/i) || u.pathname.match(/^\/tfm\/tsd\/([a-z0-9]+)/i);
-        if (m && !/^(center|report|tsd)$/i.test(m[1])) p.apt = lid(m[1]);
+        if (m && !/^(center|report|accuracy|tsd)$/i.test(m[1])) p.apt = lid(m[1]);
         if (u.searchParams.get('apt')) p.apt = lid(u.searchParams.get('apt'));
         const c = u.pathname.match(/^\/tbfm\/center\/([a-z0-9]+)/i);
         if (c) p.ctr = c[1].toUpperCase();

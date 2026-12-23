@@ -125,6 +125,79 @@ Both floors now reach ~0, which is the test. TBFM's samples still sit at 13-15 s
 the same upstream sawtooth described for 6 flows above, so a single reading of it still looks
 broken; the floor is what changed. Overnight (02:15Z) the floors were 0.3 s and 0.1 s.
 
+## TBFM at 10 flows: the lag is not flows and not parsing (2026-12-18)
+Sampled read-only on the Pi, 15:39-15:43Z, on a process restarted at 15:38 by an auto-deploy
+(so only ~29 windows): TBFM 374-519 msg/s, lag **4.4-17.4 s**, busy 3-13%, wait 0.1-2%,
+discards 0. Two facts point away from our flow count and our parse path:
+
+- **TFMS spiked at the same time** — 11.4, 14.4, 8.9 s at 15:40:33-15:41:33Z, exactly while TBFM
+  peaked at 15-17 s — on its **own** queue and sessions, 3 flows, floor 0.2-0.5 s. Two
+  independent queues stalling together is a shared cause: the SCDS side, the network, or the Pi
+  itself (load average **~15 on 4 cores** for the whole 15 minutes before; a starved dispatch
+  thread is not counted in `busyPct`, which only times our handler).
+- **Throughput is lowest at the lag peaks and highest as lag falls** (318 msg/s at 17.4 s, 505-519
+  as it dropped to 4-7 s): delivery pauses, then drains. Parsing that could not keep up would show
+  the opposite, high busy with flat throughput.
+
+So adding flows past 10 is not the next step. `GET /api/tbfm/lag` (`TbfmLag.cs`) splits each
+message's age at the Solace `SenderTimestamp` against the TBFM document's own `envTime`:
+`upstreamSec` (the center's TBFM to the SCDS publisher, FAA side) and `deliverySec` (SCDS publish
+to our receipt), **per center**. All centers share one FIFO queue, so a stall on our side or the
+broker's moves `deliverySec` for every center in step; a delay in `upstreamSec`, or in some
+centers only, is in the FAA's pipeline. Read it over 10 minutes with the box not building, and
+compare the timing of TBFM's delivery peaks with TFMS's lag. `history` also carries `stallMaxMs` (how
+late a 100 ms sleep woke) and `gcPauseMs`, so a delivery peak can be checked against this process
+actually being held up. Receipt is stamped before the process gate, so gate wait is not booked as
+delivery.
+
+## TBFM's lag measured both ways (2026-12-22): two causes, one of them ours
+Two read-only runs on the Pi, 10 flows: 12 minutes of `/api/feed` against the TBFM sockets' Recv-Q
+(01:06-01:18Z), then 15 minutes of `/api/tbfm/lag` after 20 minutes of uptime (01:51-02:07Z).
+
+**1. The everyday sawtooth (up to ~15 s) builds before the data reaches the Pi.**
+
+| medians, 83 windows of 10 s | delivery | msgs / 10 s | stall ms | GC ms | Recv-Q |
+|---|---|---|---|---|---|
+| delivery >= 4 s (34) | 10.2 s | 5,194 | 76 | 1,137 | 0 |
+| delivery < 4 s (49) | 0.5 s | 3,637 | 75 | 1,017 | 0 |
+
+- `upstreamSec` is 0-0.5 s for every center but ZDC, so the centers' own TBFM systems are on time.
+- `deliverySec` moves together across all centers (0.97-1.00 with the feed mean): it is in the
+  shared path.
+- Recv-Q was 0 in 30 of the 34 slow windows, so the data was not waiting in our kernel. SFDPS and
+  TFMS, on the same broker address, were on time through the peaks in the first run, so it is not
+  the network either.
+- It comes in bursts about 2 minutes apart, 30-60 s each, when volume jumps by about half.
+- It is not a flow ceiling that shows: 722 msg/s crossed at 4.2 s of lag, and 340-390 msg/s at
+  8-12 s. The peaks were also ~13 s at 6 flows (2026-11-03) and ~15 s at 10.
+
+What is left is the SCDS side: its queue, or its publisher handing bursts over late. That is by
+elimination. Our ack latency was not varied on its own; the 6 vs 10 flow comparison argues against
+it, but those were different days. **Do not add flows for this.**
+
+**2. Freezes are ours: the SD card.** Recv-Q passed 1 MB in 11 episodes across the two sessions, up
+to 66 s, and every feed fell behind at once (TBFM peak 63 s). The card ran 83% busy at 1.4 MB/s, 1.9 s per
+write; paging was almost nil (0.03 major faults/s). Threads in D state were in file and ext4
+journal waits. How a disk wait stops the receivers is not proven. `stallMaxMs` does **not** catch
+these (111 ms at most during two of them): the process is still scheduled, its threads are blocked.
+Use Recv-Q (`ss -tn`) for that. The remedy is less writing on that card; see `deployment-pi.md`.
+
+**ZDC's TBFM really is ~46 minutes late, and it overwrote newer times.** Sampled 02:14-02:41Z from
+the debug ring (1,776 ZDC messages): 77% are its live amendments, 45-48 min old on arrival and not
+catching up; 23% are full snapshots (all `NEW`), 0.4-7.6 min old, one about every 15 min trickled out
+over 7. The other 19 centers' messages were all under 17 s. The delay is before SCDS stamps the message. Of 78
+runway ETAs in the old stream, 57 were already past on arrival. The two streams interleave, and our
+merge had no time check, so an old amendment replaced the snapshot's value (up to 19.6 min apart).
+
+Now a record keeps the `envTime` of its newest document, and a message more than 60 s older is
+skipped, `DEL` included (`staleSkipped` in `/api/tbfm/debug`). The slack matters: updates are partial
+and our parallel receivers reorder them by seconds. So while this lasts, a ZDC flight refreshes from
+the snapshots; one not in a snapshot yet still shows the late value, with its true age. "Seen" times
+use the document time when it is late, so an STA that was already past is not kept alive as
+"re-sent". `dataDelaySec` drives the DATA n MIN LATE chip on `/tbfm` and the PGUI's Delayed Data
+alert. In `/api/tbfm/lag`, messages over 2 minutes late upstream are only counted, as `staleMsgs`:
+ZDC's swamped every mean they were in.
+
 ## Lag is the metric — `PosAge` cannot show this
 `FeedHealth` reports `lagSec`/`lagPeakSec` per feed (publisher's own timestamp vs our receipt,
 averaged over the 10 s window then reset), plus `kbPerSec` and `avgMsgBytes`. **Watch lagSec.**

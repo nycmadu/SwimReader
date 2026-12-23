@@ -21,6 +21,17 @@ CANCELED (one L) 7, **no status at all 1,176**. There is no SCHEDULED or PROPOSE
 so a bin more than about half an hour old holds only what is still retained. The response
 carries `pastRetainedMin` and the page says so.
 
+**Planned flights are kept until they go** (`TfmsParked.cs`, 2026-12-22). TFMS sends a planned
+flight when something changes, not on a clock. Live, 2,931 PLANNED records had ages spread level
+from 5 minutes right up to the 30-minute cutoff, so the purge was discarding flights still due
+out, and the demand count an hour ahead held under half the departures that happened. When
+`PurgeStale` drops a PLANNED flight, the fields demand uses are parked until it departs, is
+cancelled, is 30 minutes past its ETD, or reappears under a new reference. The chart, the GDP and GS
+modelers, the airport alerts and the demand recorder count parked flights; sector load, AFP entry
+times and the TFM flight list do not (no traversal is kept). Saved to `flight-cache/tfms-planned.json`
+every 30 min and on shutdown, since a restart would otherwise lose them. `parkedCount` is in the
+TFMS stats.
+
 **Capacity has three sources and none is always there**, so all three are returned and the page
 shows them side by side. Auto takes the first real number per side:
 
@@ -74,10 +85,11 @@ draws the result by CTA and drafts the proposed advisory in the ATCSCC format (m
 
 **ETD/ETA prefixes** in the Flight List (ADL spec v14.1 items 7 and 10): `DemandChart.EtdPrefix`
 / `EtaPrefix`. TFMS's etd/eta elements may carry a type attribute (`TfmsFlight.EtdType`/`EtaType`,
-raw); its vocabulary is unverified, so `GET /api/tfms/time-types` counts every value seen and only
-ACTUAL / PROPOSED / SCHEDULED are mapped. Otherwise the prefix is worked out (A runway departure,
+raw), counted by `GET /api/tfms/time-types`. Seen live 2026-12-22: etd ACTUAL, PROPOSED, SCHEDULED,
+ESTIMATED and METERED (a TBFM release time, the ADL's M); eta ACTUAL, ESTIMATED and SCHEDULED.
+ESTIMATED maps to E only for an airborne flight, which is what the ADL's E means. Otherwise the prefix is worked out (A runway departure,
 E airborne, P filed route, S schedule only; ETA A / E / C for an EDCT) and drawn in italics. L, T,
-N, R and M need CDM, early intent, reroute or TBFM state on TFMS's side and are never produced.
+N and R need CDM, early intent or reroute state on TFMS's side and are never produced.
 
 **Ground stop modeler** (Program Type GS in the same GDT window): `GET /api/tfms/gs/{apt}?start=&end=|stmts=1400-1500,1400-1530&facilities=&plus=`,
 `Services/GsModel.cs`, pinned by `GsModelTests`, after FSM v8.4 C.5.7. A stop holds
@@ -134,6 +146,15 @@ TFMS flight list (`fxaFlightData`), else `AfpModel.EntryTime`, the first crossin
 traversal waypoints (seconds after `TraversalBase`) into the polygon or across the line,
 interpolated. Planar lon/lat scaled by cos(lat); fine for a crossing. **The altitude band is not
 applied** (the traversal has no altitudes), so a high-altitude FCA over a busy terminal counts
-the low traffic too. The response says how many entries came from each source; check on the Pi
-how often an FCA has a TFMS list. An FCA has no capacity on the feed, so with no rate the model
+the low traffic too. The response says how many entries came from each source.
+
+**Live, 2026-12-22, the two sources never meet.** Our feed carries flight lists only for ARTCC FEAs
+(222 of them) and shapes only for the Command Center's and SDI's areas (139), with no id in both. So
+every AFP run uses route crossings (FCA016: 286 entries, about half a second), and no EDCT is ever
+matched to an AFP: the control element and RT-FSA's AFP label stay unproven until an AFP's list shows
+up. A flight on several areas has one `fxaFlight` each; `FxaFlightFor` picks the area's own (it took
+the first for all of them). Many areas stay up for days, so a default program ends with the area
+only within 24 h, else after four hours (it used to answer "program longer than 24 h").
+
+An FCA has no capacity on the feed, so with no rate the model
 runs at the demand's own hourly average and the page says so.

@@ -225,7 +225,7 @@ partial class TfmsBridge
         }
     }
 
-    private void ProcessFltdMessage(XElement msg)
+    internal void ProcessFltdMessage(XElement msg)
     {
         // Element discovery: capture unique XML paths from first 500 messages
         if (_rawSampleCount < 500)
@@ -288,7 +288,7 @@ partial class TfmsBridge
 
         // Use flightRef as key (stable across messages for same flight)
         var key = flightRef ?? acid;
-        var flight = _flights.GetOrAdd(key, _ => new TfmsFlight { FlightRef = flightRef ?? "" });
+        var flight = _flights.GetOrAdd(key, k => NewOrUnparked(k, flightRef));
 
         // If the flight's callsign changed (amendment), remove the old index entry
         // so old-callsign lookups don't return this flight under its new identity.
@@ -695,6 +695,21 @@ partial class TfmsBridge
     /// </summary>
     public static readonly ConcurrentDictionary<string, long> TimeTypeValues = new(StringComparer.Ordinal);
 
+    /// <summary>
+    /// The <c>fxaFlight</c> (a flight's name, entry and exit for one area) that belongs to
+    /// <paramref name="fcaId"/>. When none names an id, a lone entry is taken as this area's and
+    /// several are left alone: the first of several is another area's entry time as often as not.
+    /// </summary>
+    internal static XElement? FxaFlightFor(XElement? fxaData, string fcaId)
+    {
+        if (fxaData is null) return null;
+        var all = fxaData.Elements().Where(e => e.Name.LocalName == "fxaFlight").ToList();
+        static IEnumerable<string> Ids(XElement x) => x.Descendants()
+            .Where(e => !e.HasElements && e.Name.LocalName is "fcaId" or "fxaId").Select(e => e.Value.Trim());
+        if (all.FirstOrDefault(x => Ids(x).Contains(fcaId)) is { } own) return own;
+        return all.Count == 1 && !Ids(all[0]).Any(v => v.Length > 0) ? all[0] : null;
+    }
+
     internal static void NoteTimeType(TfmsFlight flight, XElement? el, bool etd)
     {
         if (el is null) return;
@@ -1013,48 +1028,38 @@ partial class TfmsBridge
                     // Create/update TMI
                     var tmiState = _tmis.GetOrAdd(fcaId, _ => new TfmsTmi { FcaId = fcaId });
 
-                    // FXA flight data (entry/exit times for this FCA)
-                    var fxaData = tmiInfoList.Elements().FirstOrDefault(e => e.Name.LocalName == "fxaFlightData");
-                    if (fxaData is not null)
+                    // FXA flight data (entry/exit times for this FCA). A flight on several areas
+                    // has one fxaFlight each, so take the one that names this area.
+                    var fxaFlight = FxaFlightFor(
+                        tmiInfoList.Elements().FirstOrDefault(e => e.Name.LocalName == "fxaFlightData"), fcaId);
+                    string? Fxa(string name) => fxaFlight?.Elements().FirstOrDefault(e => e.Name.LocalName == name)?.Value;
+                    var fcaName = fxaFlight?.Elements().FirstOrDefault(e => e.Name.LocalName == "fxaId")
+                        ?.Elements().FirstOrDefault(e => e.Name.LocalName == "fcaName")?.Value;
+                    if (fcaName is not null) tmiState.FcaName = fcaName;
+
+                    // Add/update flight in TMI
+                    if (acid is not null)
                     {
-                        var fxaFlight = fxaData.Elements().FirstOrDefault(e => e.Name.LocalName == "fxaFlight");
-                        if (fxaFlight is not null)
+                        var tmiFlight = new TfmsTmiFlight
                         {
-                            var fxaId = fxaFlight.Elements().FirstOrDefault(e => e.Name.LocalName == "fxaId");
-                            var fcaName = fxaId?.Elements().FirstOrDefault(e => e.Name.LocalName == "fcaName")?.Value;
-                            if (fcaName is not null) tmiState.FcaName = fcaName;
+                            Callsign = acid,
+                            DepArpt = dep,
+                            ArrArpt = arr,
+                            Status = status,
+                            FlightRef = flightRef,
+                            Gufi = gufi,
+                            UpdateType = updateType
+                        };
+                        if (DateTime.TryParse(Fxa("entryTm"), null, DateTimeStyles.AdjustToUniversal, out var et))
+                            tmiFlight.EntryTime = et;
+                        if (DateTime.TryParse(Fxa("exitTm"), null, DateTimeStyles.AdjustToUniversal, out var xt))
+                            tmiFlight.ExitTime = xt;
+                        if (double.TryParse(Fxa("entryLat"), NumberStyles.Any, CultureInfo.InvariantCulture, out var elat))
+                            tmiFlight.EntryLat = elat;
+                        if (double.TryParse(Fxa("entryLon"), NumberStyles.Any, CultureInfo.InvariantCulture, out var elon))
+                            tmiFlight.EntryLon = elon;
 
-                            // Entry/exit times
-                            var entryTm = fxaFlight.Elements().FirstOrDefault(e => e.Name.LocalName == "entryTm")?.Value;
-                            var exitTm = fxaFlight.Elements().FirstOrDefault(e => e.Name.LocalName == "exitTm")?.Value;
-                            var entryLat = fxaFlight.Elements().FirstOrDefault(e => e.Name.LocalName == "entryLat")?.Value;
-                            var entryLon = fxaFlight.Elements().FirstOrDefault(e => e.Name.LocalName == "entryLon")?.Value;
-
-                            // Add/update flight in TMI
-                            if (acid is not null)
-                            {
-                                var tmiFlight = new TfmsTmiFlight
-                                {
-                                    Callsign = acid,
-                                    DepArpt = dep,
-                                    ArrArpt = arr,
-                                    Status = status,
-                                    FlightRef = flightRef,
-                                    Gufi = gufi,
-                                    UpdateType = updateType
-                                };
-                                if (entryTm is not null && DateTime.TryParse(entryTm, null, DateTimeStyles.AdjustToUniversal, out var et))
-                                    tmiFlight.EntryTime = et;
-                                if (exitTm is not null && DateTime.TryParse(exitTm, null, DateTimeStyles.AdjustToUniversal, out var xt))
-                                    tmiFlight.ExitTime = xt;
-                                if (double.TryParse(entryLat, NumberStyles.Any, CultureInfo.InvariantCulture, out var elat))
-                                    tmiFlight.EntryLat = elat;
-                                if (double.TryParse(entryLon, NumberStyles.Any, CultureInfo.InvariantCulture, out var elon))
-                                    tmiFlight.EntryLon = elon;
-
-                                tmiState.Flights[acid] = tmiFlight;
-                            }
-                        }
+                        tmiState.Flights[acid] = tmiFlight;
                     }
 
                     tmiState.LastUpdated = DateTime.UtcNow;
@@ -1193,13 +1198,16 @@ partial class TfmsBridge
         }
     }
 
-    public void PurgeStale()
+    public void PurgeStale() => PurgeStale(DateTime.UtcNow);
+
+    internal void PurgeStale(DateTime now)
     {
-        var cutoff = DateTime.UtcNow.AddMinutes(-30);
+        var cutoff = now.AddMinutes(-30);
         foreach (var (key, f) in _flights)
         {
             if (f.LastSeen < cutoff)
             {
+                Park(f, now);   // before the removal, so a message arriving now finds it
                 _flights.TryRemove(key, out _);
                 if (f.Callsign is not null && ToGateTimes(f) is { } gt)
                     _recentGateTimes[f.Callsign] = (gt, DateTime.UtcNow);
@@ -1213,6 +1221,8 @@ partial class TfmsBridge
                 }
             }
         }
+
+        SweepParked(now);
 
         var gtCutoff = DateTime.UtcNow.AddHours(-3);
         foreach (var (cs, v) in _recentGateTimes)
@@ -1236,6 +1246,7 @@ partial class TfmsBridge
         fltdCount = Interlocked.Read(ref FltdCount),
         fiCount = Interlocked.Read(ref FiCount),
         flightCount = _flights.Count,
+        parkedCount = _parked.Count,
         tmiCount = _tmis.Count,
         clientCount = ClientCount
     };
@@ -1639,6 +1650,11 @@ class TfmsFlight
     public List<string>? Airways { get; set; }
     public List<TfmsSectorEntry>? Centers { get; set; }
     public List<TfmsSectorEntry>? Sectors { get; set; }
+    /// <summary>First and last center, on a record rebuilt from <see cref="ParkedFlight"/> (its
+    /// traversal is gone).</summary>
+    public (string First, string? Last)? ParkedCenters { get; set; }
+    /// <summary>Came back from <see cref="ParkedFlight"/>; TFMS has not named a status since.</summary>
+    public bool WasPlanned { get; set; }
     /// <summary>The ETD that the Centers/Sectors elapsed times count from (see ParseRouteData).</summary>
     public DateTime? TraversalBase { get; set; }
 
@@ -1904,7 +1920,7 @@ class TfmsFlight
             airlineOnTime = AirlineOnTime?.ToString("o"),
             airlineInTime = AirlineInTime?.ToString("o"),
             // Misc — "NO_DIVERSION" is the normal case, so only surface a real one.
-            diversion = string.Equals(DiversionIndicator, "NO_DIVERSION", StringComparison.OrdinalIgnoreCase)
+            diversion = !DemandChart.IsDiverted(DiversionIndicator)
                 ? null : DiversionIndicator,
             ageSec = (int)(DateTime.UtcNow - LastSeen).TotalSeconds
         };

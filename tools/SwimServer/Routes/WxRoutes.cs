@@ -5,8 +5,8 @@ namespace SwimServer;
 /// <summary>
 /// Public aviation weather for the EDST SIG view and Wind Grid Display (see <see cref="WxAloft"/>):
 ///   - GET /api/wx/sigmets  current SIGMETs and CWAs, with their outlines (cached 2 min)
-///   - GET /api/wx/winds?fcst=06|12|24  FD winds and temperatures aloft placed at NASR station
-///     positions (cached 30 min; the product is issued four times a day)
+///   - GET /api/wx/winds?fcst=0-24  GFS winds and temperatures aloft on a 2-degree grid, that many
+///     hours ahead (refreshed every 6 h in pieces, see StartWindLoop; the model runs four times a day)
 ///   - GET /api/wx/tcf  the TFM Convective Forecast polygons for the TSD (cached 5 min)
 /// A failed fetch serves the last good copy, marked stale.
 /// </summary>
@@ -17,6 +17,16 @@ static class WxRoutes
 
     static readonly ConcurrentDictionary<string, object> Cache = new();
     static readonly SemaphoreSlim Gate = new(1, 1);
+    // Each fetch sets its own limit. The shared NEXRAD client gives up at 10 s, which the winds
+    // grid (about 1 MB, 6 to 15 s) passes.
+    static readonly HttpClient Http = NewClient();
+
+    static HttpClient NewClient()
+    {
+        var h = new HttpClient { Timeout = Timeout.InfiniteTimeSpan };
+        h.DefaultRequestHeaders.UserAgent.ParseAdd("SwimReader/1.0");
+        return h;
+    }
 
     public static void Register(WebApplication app, ServerContext ctx)
     {
@@ -27,8 +37,8 @@ static class WxRoutes
             var c = await Get("sig", TimeSpan.FromMinutes(2), async () =>
             {
                 var now = DateTime.UtcNow;
-                var sig = await Fetch(ctx, "https://aviationweather.gov/api/data/airsigmet?format=json");
-                var cwa = await Fetch(ctx, "https://aviationweather.gov/api/data/cwa?format=json");
+                var sig = await Fetch("https://aviationweather.gov/api/data/airsigmet?format=json");
+                var cwa = await Fetch("https://aviationweather.gov/api/data/cwa?format=json");
                 if (sig is null && cwa is null) return null;
                 var items = new List<WxAloft.SigItem>();
                 if (sig is not null) items.AddRange(WxAloft.ParseAirSigmet(sig, now));
@@ -49,54 +59,83 @@ static class WxRoutes
             }, ctx.JsonOpts);
         });
 
-        app.MapGet("/api/wx/winds", async (string? fcst) =>
+        app.MapGet("/api/wx/winds", (int? fcst) =>
         {
-            var f = fcst is "12" or "24" ? fcst : "06";
-            var c = await Get("wind" + f, TimeSpan.FromMinutes(30), async () =>
+            var f = Math.Clamp(fcst ?? 0, 0, 24);
+            StartWindLoop();
+            var now = DateTime.UtcNow;
+            var want = now.AddHours(f);
+            var parts = WindParts.Select((g, k) => (g, k, at: WindPartAt[k])).Where(x => x.g is not null).ToList();
+            var stations = new List<object>();
+            DateTime? valid = null, oldest = null;
+            foreach (var (g, k, at) in parts)
             {
-                var now = DateTime.UtcNow;
-                var lo = await Fetch(ctx, $"https://aviationweather.gov/api/data/windtemp?region=all&level=low&fcst={f}");
-                if (lo is null) return null;
-                var hi = await Fetch(ctx, $"https://aviationweather.gov/api/data/windtemp?region=all&level=high&fcst={f}");
-                var low = WxAloft.ParseFd(lo, now);
-                if (low.Stations.Count == 0) return null;
-                if (hi is not null)
+                var i = WxAloft.HourIndex(g!, want);
+                if (i < 0) continue;
+                valid ??= g!.Hours[i];
+                if (oldest is null || at < oldest) oldest = at;
+                foreach (var p in g!.Points)
                 {
-                    // The high product adds the levels above 39,000 ft; the low one wins where both have a level.
-                    var high = WxAloft.ParseFd(hi, now);
-                    var byId = low.Stations.ToDictionary(s => s.Id);
-                    foreach (var hs in high.Stations)
+                    if (p.ByHour[i].Count == 0) continue;
+                    stations.Add(new
                     {
-                        if (!byId.TryGetValue(hs.Id, out var ls)) continue;
-                        foreach (var l in hs.Levels)
-                            if (!ls.Levels.Any(x => x.Ft == l.Ft)) ls.Levels.Add(l);
-                        ls.Levels.Sort((a, b) => a.Ft.CompareTo(b.Ft));
-                    }
-                    low = low with { LevelsFt = low.LevelsFt.Union(high.LevelsFt).OrderBy(x => x).ToList() };
+                        id = $"G{k:00}{p.Id[1..]}", lat = Math.Round(p.Lat, 3), lon = Math.Round(p.Lon, 3),
+                        w = p.ByHour[i].Select(l => new object?[] { l.Ft, l.Dir, l.Spd, l.Temp, l.LightVariable ? 1 : 0 }),
+                    });
                 }
-                return low;
-            });
-            if (c is null) return Results.Json(new { ok = false, stations = Array.Empty<object>() }, ctx.JsonOpts, statusCode: 502);
-            var p = (WxAloft.WindProduct)c.Value;
-            var nasr = ctx.GetNasr();
-            var placed = new List<object>();
-            var unplaced = new List<string>();
-            foreach (var s in p.Stations)
-            {
-                var pt = nasr is null ? null : NasrService.LookupPoint(s.Id, null, nasr);
-                if (pt is null) { unplaced.Add(s.Id); continue; }
-                placed.Add(new
-                {
-                    id = s.Id, lat = Math.Round(pt.Lat, 3), lon = Math.Round(pt.Lon, 3),
-                    w = s.Levels.Select(l => new object?[] { l.Ft, l.Dir, l.Spd, l.Temp, l.LightVariable ? 1 : 0 }),
-                });
             }
+            if (valid is null) return Results.Json(new { ok = false, loading = WindParts.Any(g => g is null), stations = Array.Empty<object>() }, ctx.JsonOpts, statusCode: 502);
             return Results.Json(new
             {
-                ok = true, stale = c.Stale, fetchedAt = c.At, fcst = f,
-                based = p.Based, valid = p.Valid, useFrom = p.UseFrom, useTo = p.UseTo,
-                levels = p.LevelsFt, stations = placed, unplaced,
+                ok = true, stale = now - oldest > TimeSpan.FromHours(8), partial = parts.Count < WindParts.Length,
+                fetchedAt = oldest, fcst = f, source = "NOAA GFS via Open-Meteo.com (CC BY 4.0)",
+                valid, useTo = valid.Value.AddMinutes(90),
+                levels = WxAloft.WindLevels.Select(l => l.Ft),
+                stations,
             }, ctx.JsonOpts);
+        });
+    }
+
+    // The wind grid is fetched in pieces of 60 points, one every 30 s, and refreshed every 6 hours
+    // (the GFS runs four times a day). Open-Meteo's free tier counts each point as a call, and a
+    // request with 33 variables as 3.3 calls, against 600 a minute and 10,000 a day: the whole
+    // 420-point grid at once (about 1,400) would be refused, and 4 refreshes a day use about 5,500.
+    // The loop starts with the first request and sleeps after 12 hours with nobody asking.
+    const int WindChunk = 60;
+    static readonly List<(double Lat, double Lon)> WindPts = WxAloft.WindGridPoints();
+    static readonly WxAloft.WindGrid?[] WindParts = new WxAloft.WindGrid?[(WindPts.Count + WindChunk - 1) / WindChunk];
+    static readonly DateTime[] WindPartAt = new DateTime[WindParts.Length];
+    static int windLoop;
+    static DateTime windAsked;
+
+    static void StartWindLoop()
+    {
+        windAsked = DateTime.UtcNow;
+        if (Interlocked.Exchange(ref windLoop, 1) == 1) return;
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                while (DateTime.UtcNow - windAsked < TimeSpan.FromHours(12))
+                {
+                    var cycle = DateTime.UtcNow;
+                    var failed = false;
+                    for (var k = 0; k < WindParts.Length; k++)
+                    {
+                        // A piece still fresh from a cycle cut short is kept.
+                        if (WindParts[k] is not null && cycle - WindPartAt[k] < TimeSpan.FromHours(5)) continue;
+                        var text = await Fetch(WxAloft.WindUrl(cycle, WindPts.Skip(k * WindChunk).Take(WindChunk)), 40);
+                        var g = text is null ? null : WxAloft.ParseWinds(text);
+                        if (g is not null) { WindParts[k] = g; WindPartAt[k] = DateTime.UtcNow; }
+                        else failed = true;
+                        await Task.Delay(TimeSpan.FromSeconds(30));
+                    }
+                    var wait = failed ? TimeSpan.FromMinutes(5) : TimeSpan.FromHours(6) - (DateTime.UtcNow - cycle);
+                    if (wait > TimeSpan.Zero) await Task.Delay(wait);
+                }
+            }
+            catch (Exception) { /* next request restarts it */ }
+            finally { Volatile.Write(ref windLoop, 0); }
         });
     }
 
@@ -108,7 +147,7 @@ static class WxRoutes
         {
             var c = await Get("tcf", TimeSpan.FromMinutes(5), async () =>
             {
-                var text = await Fetch(ctx, "https://aviationweather.gov/api/data/tcf?format=geojson");
+                var text = await Fetch("https://aviationweather.gov/api/data/tcf?format=geojson");
                 return text is null ? null : Tcf.Parse(text);
             });
             if (c is null) return Results.Json(new { ok = false, areas = Array.Empty<object>() }, ctx.JsonOpts, statusCode: 502);
@@ -125,12 +164,12 @@ static class WxRoutes
         });
     }
 
-    static async Task<string?> Fetch(ServerContext ctx, string url)
+    static async Task<string?> Fetch(string url, int timeoutSec = 15)
     {
         try
         {
-            using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(15));
-            using var resp = await ctx.NexradHttp.GetAsync(url, cts.Token);
+            using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(timeoutSec));
+            using var resp = await Http.GetAsync(url, cts.Token);
             if (!resp.IsSuccessStatusCode) return null;
             var text = await resp.Content.ReadAsStringAsync(cts.Token);
             return string.IsNullOrWhiteSpace(text) ? null : text;

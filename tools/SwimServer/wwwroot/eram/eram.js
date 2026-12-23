@@ -6038,7 +6038,7 @@ function showFlightDetail(gufi) {
         ['GS', f.groundSpeed != null ? `${Math.round(f.groundSpeed)} kt` : ''],
         ['Heading', heading],
         ['T/V Speed', tvSpd],
-        ['Route', f.route || ''],
+        ['Route', fRoute(f)],
         ['Rules', f.flightRules || ''],
         ['STAR', f.star || ''],
         ['Coord Fix', f.coordinationFix || ''],
@@ -8570,7 +8570,7 @@ function showFlightInRA(f) {
     const coord = coordFix ? (ctStr ? `${coordFix} ${prefix}${ctStr}` : coordFix) : '';
     const dest = f.destination || '';
 
-    let routeStr = f.route || '';
+    let routeStr = fRoute(f);
     if (f.star && !routeStr.toUpperCase().includes(f.star.toUpperCase())) routeStr += (routeStr ? '.' : '') + f.star;
     const lastToken = routeStr.toUpperCase().split(/[.\s]/).filter(Boolean).pop() || '';
     if (dest && lastToken !== dest.toUpperCase() && !lastToken.startsWith(dest.toUpperCase() + '/')) routeStr += (routeStr ? '.' : '') + dest;
@@ -10315,6 +10315,18 @@ function stationVci(gufi) {
     const f = flights.get(gufi);
     EramLink.send('vci', { gufi, callsign: f ? f.callsign : null, on: vciActive.has(gufi) });
 }
+// A route amended at the linked EDST (ours, for simulation; owner 2026-12-22): kept in this page
+// only, shown in the flight plan readout and the flight detail, and dropped once SWIM sends this
+// flight a route other than the one it was amended over. The drawn route line stays SWIM's.
+const routeOverride = new Map();    // gufi -> { route, base }
+function fRoute(f) {
+    const o = routeOverride.get(f.gufi);
+    if (o) {
+        if (o.base === (f.route || '')) return o.route;
+        routeOverride.delete(f.gufi);
+    }
+    return f.route || '';
+}
 function stationFind(m) {
     if (m.gufi && flights.has(m.gufi)) return flights.get(m.gufi);
     if (!m.callsign) return null;
@@ -10358,6 +10370,30 @@ if (window.EramLink && !REPLAY_PAGE) {
         stationSent.set(f.gufi, stationSig(f.gufi));
         invalidateMarker(f.gufi);
     });
+    EramLink.on('route', (m) => {
+        const f = stationFind(m);
+        if (f && m.route) routeOverride.set(f.gufi, { route: String(m.route), base: f.route || '' });
+        else if (f) routeOverride.delete(f.gufi);   // the D-side undid its amendment (Previous Route)
+    });
+    // An entry typed at the D-side MCA (ours: on a real station one ERAM host serves both
+    // positions). It runs here, on the flight data both positions share; its feedback and any
+    // Response Area readout go back to the D-side, and this RA is left as it was.
+    EramLink.on('cmd', (m) => {
+        if (!m.id || !m.cmd || m.fac !== myFacility) return;
+        if (![...mySectors].some(s => EramLink.normSec(s) === EramLink.normSec(m.sec))) return;
+        const ra = document.getElementById('ra-content');
+        const before = ra ? ra.innerHTML : '';
+        let res;
+        try { res = processCommand(String(m.cmd)); } catch (e) { console.warn('[station cmd]', e); res = { feedback: [{ type: 'err', text: 'INVALID ENTRY' }] }; }
+        Promise.resolve(res).then((r) => {
+            let lines = null;
+            if (ra && ra.innerHTML !== before) {
+                lines = [...ra.children].map(d => d.textContent).filter(Boolean);
+                ra.innerHTML = before;
+            }
+            EramLink.send('cmdreply', { id: m.id, feedback: (r && r.feedback) || [], ra: lines });
+        }, () => EramLink.send('cmdreply', { id: m.id, feedback: [{ type: 'err', text: 'INVALID ENTRY' }] }));
+    });
     // Optional links (ours; switched on in EDST's Options Menu): a D-side trial plan drawn
     // dashed on the scope.
     EramLink.on('trial', (m) => {
@@ -10387,22 +10423,37 @@ if (window.EramLink && !REPLAY_PAGE) {
 const stationSent = new Map();   // gufi -> last signature sent or received
 let stationTrialLayer = null;
 const stationHs = v => v ? String(v).replace(/^[HS](?=\d)/, '') : null;
+// The altitude field as EDST writes it (EdstLists.AltField: 340, VFR/105, 250B270, 110T340)
+// when an assigned (QZ) or interim (QQ) altitude was entered here; null leaves the feed's.
+function stationAlt(gufi) {
+    const a = localAssignedAlt.get(gufi);
+    const li = localInterimAlt.get(gufi);
+    const i = li && li.type === 'L' ? null : li;   // a local interim stays on this scope (QQ L)
+    if (!a && !i) return null;
+    const f = flights.get(gufi);
+    const H = ft => String(Math.round(ft / 100)).padStart(3, '0');
+    let base;
+    if (a) base = a.block ? a.block : a.rules === 'VFR' ? (a.feet != null ? 'VFR/' + H(a.feet) : 'VFR') : a.rules === 'OTP' ? 'OTP' : (a.feet != null ? H(a.feet) : '');
+    else base = f && f.assignedAltitude != null ? H(f.assignedAltitude) : '';
+    if (i && i.feet != null && (!a || (!a.block && !a.rules))) return H(i.feet) + 'T' + base;
+    return base || null;
+}
 function stationSig(gufi) {
     const h = hsfData.get(gufi);
-    return `${stationHs(h && h.heading) || ''}/${stationHs(h && h.speed) || ''}/${pointoutAcked.has(gufi) ? 1 : 0}`;
+    return `${stationHs(h && h.heading) || ''}/${stationHs(h && h.speed) || ''}/${pointoutAcked.has(gufi) ? 1 : 0}/${stationAlt(gufi) || ''}`;
 }
 function stationFlightData(gufi, force) {
     if (!window.EramLink || REPLAY_PAGE || !gufi) return;
     const sig = stationSig(gufi);
-    if (!force && (stationSent.get(gufi) || '//0') === sig) return;
+    if (!force && (stationSent.get(gufi) || '//0/') === sig) return;
     stationSent.set(gufi, sig);
     const f = flights.get(gufi);
     const h = hsfData.get(gufi);
     EramLink.send('fdata', { gufi, callsign: f ? f.callsign : null,
-        h: stationHs(h && h.heading), s: stationHs(h && h.speed), poAck: pointoutAcked.has(gufi) });
+        h: stationHs(h && h.heading), s: stationHs(h && h.speed), poAck: pointoutAcked.has(gufi), alt: stationAlt(gufi) });
 }
 function stationSendFlightData() {
-    for (const g of new Set([...hsfData.keys(), ...pointoutAcked])) stationFlightData(g, true);
+    for (const g of new Set([...hsfData.keys(), ...pointoutAcked, ...localAssignedAlt.keys(), ...localInterimAlt.keys()])) stationFlightData(g, true);
 }
 // The whole on-frequency list, for a D-side that has just signed on.
 function stationSendVci() {
@@ -12810,6 +12861,17 @@ function buildToolbar() {
     arrowBtn.addEventListener('mousedown', (e) => {
         if (e.button === 1) { e.preventDefault(); e.stopPropagation(); }
     });
+    // EDST (ours, owner 2026-12-22): in the empty gray above the arrow, opens or brings forward
+    // the EDST (D-side) for this sector, as XX EDST does. Not an ERAM toolbar button.
+    if (window.EramLink && !REPLAY_PAGE) {
+        const ds = document.createElement('div');
+        ds.className = 'tb-dside-btn';
+        ds.textContent = 'EDST';
+        ds.title = 'Not an ERAM button: open or bring forward the EDST (D-side) for this sector';
+        ds.addEventListener('click', (e) => { e.stopPropagation(); EramLink.openPartner(myFacility, stationSector()); });
+        ds.addEventListener('mousedown', (e) => { if (e.button === 1) { e.preventDefault(); e.stopPropagation(); } });
+        leftBar.appendChild(ds);
+    }
     leftBar.appendChild(arrowBtn);
     masterRow.appendChild(leftBar);
 

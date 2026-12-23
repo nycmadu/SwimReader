@@ -13,11 +13,16 @@ desktop (`/tfm/ws`). What `/` is now, and the rules the user set:
   indicator on the panel (user: useless; Server Status is under System > Administration, operator only).
 - **Desktop icons** (`ON_DESKTOP`, `ON_DESKTOP_RIGHT`, `FOLDERS` in `desktop.js`): the products and
   main pages down the left edge. On the right (user, 12-21: misc tools and research as icons too,
-  "the more random ones" in a folder) the research pages (report-sheet icon `.img.doc`), Route
+  "the more random ones" in a folder) the research pages, Route
   Finder, and the **Other Tools** folder: a file-manager window (`openFolder`, one per folder) of
   launchers for Scratchpads, Incident Archive, Sectors, Heatmap, TDLS Clearances, ITWS and the API
-  Reference. `'|'` in an icon list starts a new column.
-- "NOT FOR OPERATIONAL USE" in red caps sits centered on the top panel of the desktop and of the login screen (user, 12-21).
+  Reference. `'|'` in an icon list starts a new column. The TDLS clearance delivery simulator has its
+  own icon after FDIO (user 12-22); icon labels drop a menu item's trailing `...`. Every app on the desktop and in
+  Other Tools has its own drawing (`svg:` in `desktop.js`, `desktop/icons/*.svg`, user 12-22), made to
+  look like the app; the TMU workstation's tools still share the generic `wsicon` and `doc` ones.
+- The desktop's top panel carries the title in the middle, "SwimReader" with the subtitle "System Wide Information
+  Management", and "NOT FOR OPERATIONAL USE" in red caps beside the clock (user, 12-22; it was centered before).
+  Narrow windows drop the subtitle, then the title, never the warning. The login screen keeps the warning centered.
 - Each virtual Firefox window has an **Open in New Tab** button after the location bar (user, 12-21): the page moves to a real tab and the window closes.
 - **Products open in a new browser tab** (`window.open(path, name)`, no features string), one tab
   per product: ERAM `eram-rside`, EDST `eram-dside` (the eram-link pair), `stars-{fac}`,
@@ -29,7 +34,7 @@ desktop (`/tfm/ws`). What `/` is now, and the rules the user set:
   windows to the same `#desk` and window list and leaves the panels, clock and login to the
   desktop. Both window managers draw from one stacking counter (`SwimDesktop.z`) and drop each
   other's focus (`SwimDesktop.blur` / `TfmWs.blur`); ws.js's `TfmWs` bridge passes calls about a
-  desktop window to the desktop's own bridge. The TMU Workstation icon starts the webtop; the TFM
+  desktop window to the desktop's own bridge. The TMU Workstation icon is a folder of every workstation tool (user 12-22), built from the Applications > Traffic Management list so a tool added there shows up in it too: the Thin Client Webtop, the X tools and the TFM web reports; the TFM
   tools in Applications > Traffic Management open as windows here with their replica looks.
   System > TMU Workstation carries the workstation's Preferences, Shared Setups and Log Out
   (closes its windows). The saved session (`tfmws.v1`, shared with `/tfm/ws`) comes back
@@ -42,6 +47,11 @@ desktop (`/tfm/ws`). What `/` is now, and the rules the user set:
   viewport (≤760 px wide or ≤480 px high) to `/cards`, the old card page, unchanged
   (`?desktop` overrides). `shared/gtk.js` adds `html.gtk` only off mobile, and `shared/gtk.css`
   restyles only under that class, so the old theme CSS stays and must not be deleted.
+- **The desktop works by touch** (user, 12-22). A phone with "Desktop site" on, or an iPad, reports a
+  desktop browser and gets this page, and its icons used to open only on `dblclick`, which touch
+  browsers don't reliably send. One tap opens an icon; a mouse still double-clicks. Window drags also
+  end on `pointercancel`, or the drag shield stays up and blocks every tap. New controls here must not
+  depend on hover or double-click alone.
 - **Dark theme** (user, 12-21): System > Dark Theme, kept per browser in localStorage
   `swim.gtkDark`. `shared/gtk.js` sets `html.gtk-dark`; the palette lives in
   `shared/gtk-theme.css` (light and dark variables). Every GTK rule (`shared/gtk.css`, each
@@ -55,7 +65,7 @@ desktop (`/tfm/ws`). What `/` is now, and the rules the user set:
   light page under the light theme, the old inverted dark page (`swagger-dark.css`) under the
   dark theme and on phones. `offline.html` is left alone: it is the installed app's (phone)
   fallback and is the only file the service worker caches, so it could not load the GTK files.
-  Our TFM web pages (`/tfm` flight list, `/tfm/aptc`, `/tfm/flow`, `/tfm/route`) share
+  Our TFM web pages (`/tfm/review` on the TBFM boards' `tbfm.gtk.css`; `/tfm` flight list, `/tfm/aptc`, `/tfm/flow`, `/tfm/route`) share
   `tfm/tfm.gtk.css`. Not converted, as replicas: demand, advisories, RT-FSA compliance, POET, PRD
   (built on the demand look) and Diversion Recovery (the DRT web page's white table).
   NAS Map and Heatmap load `shared/ws-embed.js`, so in a desktop window their HOME button hides

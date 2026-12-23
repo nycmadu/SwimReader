@@ -75,8 +75,14 @@ partial class TbfmBridge
     private static string? RealTracon(TbfmLink? l) =>
         l?.Tracon is { Length: > 0 } t && t != "EDC" ? t : null;
 
-    private static double? DelayOf(DateTime? sta, DateTime? eta) =>
-        sta.HasValue && eta.HasValue ? Math.Round((sta.Value - eta.Value).TotalMinutes, 1) : null;
+    /// <summary>TBFM schedules a few hours ahead at most, so an STA and ETA further apart than this
+    /// are not one arrival: one of them is a bad timestamp. Seen live as an 11,985,386 min hold
+    /// at PDX, which put 199,777 hold hours in the metering report.</summary>
+    internal const double MaxDelayMin = 12 * 60;
+
+    internal static double? DelayOf(DateTime? sta, DateTime? eta) =>
+        sta.HasValue && eta.HasValue && Math.Abs((sta.Value - eta.Value).TotalMinutes) <= MaxDelayMin
+            ? Math.Round((sta.Value - eta.Value).TotalMinutes, 1) : null;
 
     private static string? Fl(TbfmFlight f, string k) => f.Flt.TryGetValue(k, out var v) ? v : null;
     private static string? Mr(TbfmFlight f, string k) => f.Mrp.TryGetValue(k, out var v) ? v : null;
@@ -360,6 +366,19 @@ partial class TbfmBridge
                 effective = x.r.EffectiveTime, type = x.r.Type,
             })
             .ToArray();
+
+    /// <summary>Airport acceptance rates TBFM is restricting to, by LID (its default means none).</summary>
+    public Dictionary<string, int> RestrictedAars()
+    {
+        var outp = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+        foreach (var r in _centers.Values.SelectMany(c => c.Rates.Values.Where(r => r.Kind == "aar")).OrderBy(r => r.Received))
+        {
+            var lid = NasRoutes.Lid(r.Id);
+            if (r.Rate is { } v && v > 0 && v < UnrestrictedRate) outp[lid] = (int)v;
+            else outp.Remove(lid);   // a newer "unrestricted" ends an older restriction
+        }
+        return outp;
+    }
 
     // ── /api/tbfm/airports — the directory ───────────────────────────────────
 
@@ -647,6 +666,7 @@ partial class TbfmBridge
             ctr = c.Id,
             heartbeatSec = c.LastHeartbeat is { } h ? (int)(now - h).TotalSeconds : (int?)null,
             lastMessageSec = c.LastMessage is { } lm ? (int)(now - lm).TotalSeconds : (int?)null,
+            dataDelaySec = c.DataDelaySec(now),
             tracons = c.Tracons.Keys.OrderBy(k => k).ToArray(),
             scheduled = mine.Count,
             delayed = allDelays.Count(d => d >= 1),

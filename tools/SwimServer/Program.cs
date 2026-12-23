@@ -129,6 +129,13 @@ var itwsQueue = Environment.GetEnvironmentVariable("ITWS_QUEUE") ?? "";
 var itwsHost = Environment.GetEnvironmentVariable("ITWS_HOST") ?? "tcps://ems1.swim.faa.gov:55443";
 var itwsVpn = Environment.GetEnvironmentVariable("ITWS_VPN") ?? "ITWS";
 
+// NOTAM credentials (AIM NMS Publication over SCDS, VPN AIM_FNS): the NOTAMs for the EDST NOTAMS view.
+var notamUser = Environment.GetEnvironmentVariable("NOTAM_USER") ?? "";
+var notamPass = Environment.GetEnvironmentVariable("NOTAM_PASS") ?? "";
+var notamQueue = Environment.GetEnvironmentVariable("NOTAM_QUEUE") ?? "";
+var notamHost = Environment.GetEnvironmentVariable("NOTAM_HOST") ?? "tcps://ems4.swim.faa.gov:55443";
+var notamVpn = Environment.GetEnvironmentVariable("NOTAM_VPN") ?? "AIM_FNS";
+
 // TBFM credentials (Time Based Flow Management — TBFM MIS metering: STA/ETA at meter fix + runway).
 // A separate SCDS subscription; host/VPN come from the portal, so there is no guessed default host.
 var tbfmUser = Environment.GetEnvironmentVariable("TBFM_USER") ?? "";
@@ -293,6 +300,10 @@ var tfdm = new TfdmBridge(tfdmUser, tfdmPass, tfdmQueue, tfdmHost, tfdmVpn, json
 // ITWS bridge — own Solace session for terminal weather products
 var itws = new ItwsBridge(itwsUser, itwsPass, itwsQueue, itwsHost, itwsVpn, jsonOpts);
 itws.SetHistoryDir(Path.Combine(Directory.GetCurrentDirectory(), "itws-history"));
+// NOTAM bridge — own Solace session (AIM_FNS); the store is kept on disk because the feed sends
+// only new and changed NOTAMs, never the ones already in force.
+var notams = new NotamBridge(notamUser, notamPass, notamQueue, notamHost, notamVpn);
+notams.SetCacheDir(Path.Combine(Directory.GetCurrentDirectory(), "notam-cache"));
 // TBFM bridge — own Solace session for metering schedules (ERAM STA / DELAY RDBs)
 var tbfm = new TbfmBridge(tbfmUser, tbfmPass, tbfmQueue, tbfmHost, tbfmVpn);
 
@@ -309,7 +320,7 @@ var flowRecorder = new FlowOutcomeRecorder(Path.Combine(Directory.GetCurrentDire
                                           && string.Equals(Lid(f.Destination), Lid(apt), StringComparison.OrdinalIgnoreCase));
         if (TrackRoutes.CurrentLegFirst(legs).FirstOrDefault() is { } sf)
         {
-            edct = FlowOutcomeRecorder.ParseIso(sf.EdctTime);
+            edct = FlowOutcomeRecorder.ParseIso(sf.EdctTime ?? sf.EdctAtDeparture);
             atd = FlowOutcomeRecorder.ParseIso(sf.ActualDepartureTime);
         }
         if (t == null && edct == null && atd == null) return null;
@@ -351,9 +362,14 @@ var postOps = new PostOpsRecorder(Path.Combine(Directory.GetCurrentDirectory(), 
                    && System.Text.RegularExpressions.Regex.IsMatch(rmk, @"(^|[^A-Z0-9])NRP([^A-Z0-9]|$)",
                        System.Text.RegularExpressions.RegexOptions.IgnoreCase);
         var (filed, route, filedNm, flownNm, ctrs) = PostOpsRoutes(sf);
-        return new PostOpsJoin(FlowOutcomeRecorder.ParseIso(sf.EdctTime), nrp,
+        return new PostOpsJoin(FlowOutcomeRecorder.ParseIso(sf.EdctTime ?? sf.EdctAtDeparture), nrp,
             FlowOutcomeRecorder.ParseIso(sf.ActualDepartureTime), filed, route, filedNm, flownNm, ctrs);
     });
+
+// Demand vs. capacity after the fact (/tfm/review): the demand forecast as it stood hours ahead, the
+// rate in force and what landed, one line per airport and hour in demand-history/. See DemandHistory.
+var demandHistory = new DemandHistory(Path.Combine(Directory.GetCurrentDirectory(), "demand-history"),
+    lid => nasrData is { } n && (n.AirportInfo.ContainsKey(lid) || n.AirportInfoIcao.ContainsKey(lid)));
 
 // POET's filed route, Distance metric and filed centers for one SFDPS leg as it closes. The filed
 // route is the first one SFDPS sent; flown distance is the tracked path, joined to the airports at
@@ -700,6 +716,7 @@ var serverCtx = new ServerContext
     Ctl = ctlRecorder,
     Arrivals = arrivalWatch,
     PostOps = postOps,
+    DemandHistory = demandHistory,
     FcaHistory = fcaHistory,
     ArtccBounds = artccBounds,
     FindAirport = airportDir.Find,
@@ -771,6 +788,7 @@ EramRoutes.Register(app, serverCtx);
 EdstRoutes.Register(app, serverCtx, faaRoutes);   // /eram/edst: D-side Aircraft List and Departure List
 FdioRoutes.Register(app, serverCtx);   // /fdio: FDIO strip printer and terminal
 AirspaceRoutes.Register(app, serverCtx);
+NotamRoutes.Register(app, serverCtx, notams);   // /api/notams: SWIM NOTAMs for the EDST NOTAMS view
 WxRoutes.Register(app, serverCtx);   // /api/wx: SIGMETs, CWAs and winds aloft from AWC for the EDST SIG and WIND views
 
 // /api/track/{callsign} — aggregate one callsign across all sources (mobile track page)
@@ -988,6 +1006,8 @@ flowRecorder.LoadPending(cacheDir);   // metered flights still in the air when w
 tfms.Advisories.Load(cacheDir, DateTime.UtcNow);   // TMI advisories: a program is advised once and lasts hours
 ctlRecorder.LoadPending(cacheDir);    // controlled flights not yet departed when we stopped
 postOps.LoadPending(cacheDir);        // legs still open when we stopped
+tfms.LoadParked(cacheDir);            // planned flights TFMS may not mention again before they go
+demandHistory.LoadPending(cacheDir);  // forecasts for hours that have not happened yet
 
 // Initialize flight pinning (server-side persistence of user-protected flights)
 FlightPinService.Initialize(historyDir, historyJsonOpts);
@@ -1007,6 +1027,7 @@ FeedHealth.Start();
 // first all-days query after every restart fell back to a full scan (~5 s) while it loaded, and
 // raced the index rebuild's own disk writes. It builds on a background thread either way.
 TdlsCallsignIndex.EnsureBuilt(tdlsHistoryDir);
+TdlsGateIndex.Start(tdlsHistoryDir, historyDir);
 if (FeedGuard.LiveFeed)
 {
     // Background so a Solace receiver hung inside the SDK can't keep the process
@@ -1023,6 +1044,7 @@ if (FeedGuard.LiveFeed)
     tfdm.Start();
     itws.Start();
     tbfm.Start();
+    notams.Start();
 }
 else
 {
@@ -1567,14 +1589,23 @@ var tfdmQueueSampleTimer = new Timer(_ => { try { tfdm.SampleQueues(); } catch (
 // looking at should not be built. NAS_FUSION_MS tunes it; 0 disables the timer entirely (a
 // request then still gets a synchronous pass).
 var nasFusionMs = int.TryParse(Environment.GetEnvironmentVariable("NAS_FUSION_MS"), out var nfm) ? nfm : 2000;
+// Timer callbacks overlap when one runs longer than the period, which is what a stalled Pi does.
+// Overlapping passes queue up behind each other, and overlapping broadcasts write one client's
+// NasView from two threads, which corrupts it for good. So a tick that finds one running is skipped.
+int nasTickBusy = 0;
 var nasFusionTimer = nasFusionMs > 0
     ? new Timer(_ =>
         {
-            // The pass first, then the broadcast, on one timer and in this order: the stream
-            // diffs against the snapshot the pass just built, so splitting them across two
-            // timers would hand every client a picture one tick stale half the time.
-            try { serverCtx.Nas.Tick(); } catch (Exception ex) { Console.WriteLine($"[NAS] pass failed: {ex.Message}"); }
-            try { serverCtx.NasStream.Tick(); } catch (Exception ex) { Console.WriteLine($"[NAS] broadcast failed: {ex.Message}"); }
+            if (Interlocked.CompareExchange(ref nasTickBusy, 1, 0) != 0) return;
+            try
+            {
+                // The pass first, then the broadcast, on one timer and in this order: the stream
+                // diffs against the snapshot the pass just built, so splitting them across two
+                // timers would hand every client a picture one tick stale half the time.
+                try { serverCtx.Nas.Tick(); } catch (Exception ex) { Console.WriteLine($"[NAS] pass failed: {ex.Message}"); }
+                try { serverCtx.NasStream.Tick(); } catch (Exception ex) { Console.WriteLine($"[NAS] broadcast failed: {ex.Message}"); }
+            }
+            finally { Volatile.Write(ref nasTickBusy, 0); }
         },
         null, TimeSpan.FromSeconds(5), TimeSpan.FromMilliseconds(nasFusionMs))
     : null;
@@ -1594,7 +1625,9 @@ var flowTimer = new Timer(_ =>
     try
     {
         var now = DateTime.UtcNow;
-        flowRecorder.Tick(tbfm.OutcomeSamples(now), now);
+        var etas = PredictionReport.TfmsEtas(tfms.AllFlightRecords(), now);
+        flowRecorder.Tick(tbfm.OutcomeSamples(now), now, (aid, apt) =>
+            etas.TryGetValue(PredictionReport.EtaKey(aid, apt), out var e) ? e : null);
         if (++flowTicks % 10 == 0) SaveFlowPending();
         if (flowTicks % 1440 == 1) flowRecorder.Prune(now);
     }
@@ -1628,6 +1661,22 @@ var postOpsTimer = new Timer(_ =>
     }
     catch (Exception ex) { Console.WriteLine($"[POSTOPS] tick failed: {ex.Message}"); }
 }, null, TimeSpan.FromSeconds(110), TimeSpan.FromSeconds(60));
+// Demand history: one pass over TFMS a minute for landings and takeoffs, one demand count every
+// quarter hour, one append an hour. Pending saved every 10 min and on shutdown.
+int demandTicks = 0;
+var demandTimer = new Timer(_ =>
+{
+    try
+    {
+        var now = DateTime.UtcNow;
+        demandHistory.Tick(now, Interlocked.Read(ref tfms.FltdCount), tfms.Movements(),
+            (from, to) => tfms.AirportLoadItems(from, to, null), () => AirportRates.Now(tfms, tfdm, tbfm));
+        if (++demandTicks % 10 == 0) demandHistory.SavePending(cacheDir);
+        if (demandTicks % 30 == 0) tfms.SaveParked(cacheDir);   // a few MB
+        if (demandTicks % 1440 == 1) demandHistory.Prune(now);
+    }
+    catch (Exception ex) { Console.WriteLine($"[DEMAND] tick failed: {ex.Message}"); }
+}, null, TimeSpan.FromSeconds(120), TimeSpan.FromSeconds(60));
 // EDCT outcomes: one pass over SFDPS a minute, keeping only flights with an EDCT (a few hundred
 // on a program day). Writes only when a flight settles. Pending saved every 10 min and on shutdown.
 int ctlTicks = 0;
@@ -1712,7 +1761,9 @@ var taisSnapshotTimer = new Timer(_ =>
 
 // Prevent GC from collecting timers in Release mode — JIT considers local vars dead after last use,
 // so timers silently stop firing. Registering a shutdown callback keeps them reachable.
-var allTimers = new[] { radarRefTimer, cacheTimer, purgeTimer, statsTimer, healthTimer, nasrTimer, batchTimer, flightGroupTimer, asdexBatchTimer, asdexPurgeTimer, stddsAuxPurgeTimer, tdlsFlushTimer, tdlsPurgeTimer, taisFlushTimer, taisPurgeTimer, tfmsFlushTimer, tfmsPurgeTimer, itwsHistoryTimer, flowTimer, ctlTimer, postOpsTimer, budgetTimer, csIndexTimer, eramSnapshotTimer, asdexSnapshotTimer, taisSnapshotTimer, sectorTrackerTimer, nexradRefreshTimer, aircraftSaveTimer /*, poFlushTimer, investigationFlushTimer */ };
+// Every timer above must be listed: six were not, and arrival holding, the TFDM purge and the TBFM
+// purge never ran on the Pi. LiveFeedFindingsTests fails if one is left out.
+var allTimers = new[] { radarRefTimer, cacheTimer, purgeTimer, statsTimer, healthTimer, nasrTimer, batchTimer, flightGroupTimer, asdexBatchTimer, asdexPurgeTimer, stddsAuxPurgeTimer, tdlsFlushTimer, tdlsPurgeTimer, taisFlushTimer, taisPurgeTimer, tfmsFlushTimer, tfmsPurgeTimer, itwsHistoryTimer, flowTimer, ctlTimer, postOpsTimer, budgetTimer, csIndexTimer, eramSnapshotTimer, asdexSnapshotTimer, taisSnapshotTimer, sectorTrackerTimer, nexradRefreshTimer, aircraftSaveTimer, arrivalWatchTimer, tfdmFlushTimer, tfdmPurgeTimer, tfdmQueueSampleTimer, tbfmPurgeTimer, pinCleanupTimer, demandTimer /*, poFlushTimer, investigationFlushTimer */ };
 // Re-encode finished replay hours gzip → zstd (~10x smaller) so the replay budget reaches much further back.
 ReplayCompactor.Start(replayDir, app.Lifetime.ApplicationStopping);
 // Bundled STARS feed (stars/SwimReader.Server.exe in the desktop package). No-op elsewhere.
@@ -1739,6 +1790,8 @@ app.Lifetime.ApplicationStopping.Register(() => GracefulShutdown.Run(
     ("tmi advisories", () => tfms.Advisories.SaveIfDirty(cacheDir)),   // small; no-op when clean
     ("ctl outcomes", () => ctlRecorder.SavePending(cacheDir)),   // tens of KB
     ("post-ops legs", () => postOps.SavePending(cacheDir)),   // a few MB at most
+    ("demand history", () => demandHistory.SavePending(cacheDir)),   // about 1 MB
+    ("tfms planned flights", () => tfms.SaveParked(cacheDir)),   // a few MB
     ("replay recorders", () => { SwimServer.ReplayRecorder.DisposeAll(asdex.Recorders.Concat(tais.Recorders).Append(eramRecorder), TimeSpan.FromSeconds(2)); }
 ), // all ~180 close in parallel and drain their queues (was 1.9s, one by one)
     ("flight cache", () => FlightCacheService.Save(flights, cacheDir, cacheJsonOpts, backfill: false)),
@@ -1983,10 +2036,9 @@ void ProcessFlight(XElement flight, string rawXml)
         if (rwyTime is not null)
         {
             var actTime = rwyTime.Elements().FirstOrDefault(e => e.Name.LocalName == "actual")?.Attribute("time")?.Value;
-            if (!string.IsNullOrEmpty(actTime)) state.ActualDepartureTime = actTime;
             // EDCT (Expected Departure Clearance Time) — assigned by GDP/CTOP/Ground Stop
             var ctlTime = rwyTime.Elements().FirstOrDefault(e => e.Name.LocalName == "controlled")?.Attribute("time")?.Value;
-            state.EdctTime = string.IsNullOrEmpty(ctlTime) ? null : ctlTime;
+            state.SetRunwayTimes(actTime, ctlTime);
         }
         else
         {

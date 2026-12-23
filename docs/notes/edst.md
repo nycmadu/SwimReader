@@ -56,8 +56,16 @@ conflict probe re-run with that flight's altitude, speed (wind kept, IAS to TAS 
 1,000 ft) or a direct-to applied, plus the current plan's counts. Direct-to-Fix lists the route
 fixes still ahead (`GET /api/edst/fixes?gufi=`, NASR-resolved, with ETAs). Stop Probe, hold data,
 Delete, IAFDOF are local to the browser. Rows also carry `prevRoute` (SFDPS first route),
-coordination fix/time, ICAO fields for the readout, `tfm` (an ATCSCC ROUTE advisory in force whose
-traffic includes the flight: the T column and the TMI id in remarks) and `holding` (ArrivalWatch).
+coordination fix/time, ICAO fields for the readout, `tfm` and `holding` (ArrivalWatch).
+
+**Which reroute a flight is in: SFDPS `TMI_IDS`.** Measured live 2026-12-22 across ZDC/ZNY/ZOB
+(1,242 ACL rows): reroute ids look like `RRDCC02401-`, which is `RR` + the advisory's own
+`TMI ID: RRDCC024` + two more digits (not decoded). So `tfm` is now `{ tmi, name, route, req }`
+for the advisory SFDPS names, with `route`/`req` the advisory's row for the city pair
+(`FaaRouteParsers.RouteFor`; an origin and a destination segment are joined at their shared fix).
+Before this, `tfm` was any advisory whose traffic included the city pair, which marked flights the
+reroute was never sent to. The cyan T, Quick View and TFM Reroute Menu (101 3.2.10-3.2.11) are
+built on it; the merge into the route is `edst/reroute.js`.
 Not built: the coordination column, Trial Restrictions/Departure, SIG and WIND views.
 
 **Toolbar and the WX / ALTIM SET views (TI 6110.101 2.1, ch. 11-12).** The toolbar is the
@@ -75,14 +83,26 @@ delete, ALTIM SET fills the first blank slot (lines, then columns) and leaves a 
 FONT, BRIGHT per the manual's ranges; left click decreases, middle (or Shift) increases.
 
 **SIGMETS view and Wind Grid Display (TI 6110.101 ch. 10 and 7).** Neither is on SWIM, so
-`Routes/WxRoutes.cs` fetches them from the Aviation Weather Center (the Pi can reach it, the cloud
-container cannot): `/api/wx/sigmets` (airsigmet + cwa JSON, cached 2 min) and `/api/wx/winds`
-(the FD winds and temperatures aloft text, low and high levels, cached 30 min, stations placed by
-NASR). `Services/WxAloft.cs` holds the parsers, pinned by `WxAloftTests`; AWC field names are read
+`Routes/WxRoutes.cs` fetches them from public APIs (the Pi can reach them, the cloud container
+cannot): `/api/wx/sigmets` from the Aviation Weather Center (airsigmet + cwa JSON, cached 2 min) and
+`/api/wx/winds` from **Open-Meteo's copy of NOAA's GFS** (CC BY 4.0, free for non-commercial use up to
+10,000 weighted calls a day). **The FD winds aloft text it first used was retired in November 2026**
+with the NAM model, and the AWC endpoint now only says so. Until 2026-12-22 one request covered 153 points, 3 by 3.5
+degrees, 11 pressure levels and 28 hours (about 1 MB), cached 3 h: roughly 500 weighted calls, 4,000
+a day at most. The answer takes 6 to 15 s, so `WxRoutes` has its own HttpClient: the shared one's 10 s
+limit failed the first load on the Pi. **2026-12-22 (owner: "the arrows are just very sparse"): 2-degree grid, 420 points, fetched in
+pieces.** The whole grid in one request would weigh about 1,400 calls and be refused by the 600 a
+minute limit, so `StartWindLoop` asks for 60 points (about 200 weighted calls) every 30 s, fills the
+grid in about 3.5 min and refreshes it every 6 h (about 5,500 a day). It starts with the first
+request and sleeps after 12 h with nobody asking. Until the grid is full the answer carries
+`partial: true` and the page asks again each minute. `Services/WxAloft.cs` holds the parsers, pinned by `WxAloftTests`; AWC field names are read
 defensively (several spellings, epoch or ISO times, GeoJSON or plain lists) because they were not
 checked against a live response from here. SIG lists SIGMETs whose outline touches the center's
 boundary and CWAs from its own CWSU; PRINT only acknowledges (no printer). The Wind Grid Display
-draws the FD stations, interpolated between FD levels, rather than ERAM's regular model grid.
+interpolates between those levels at their standard pressure altitudes; levels within 1,500 ft of the
+ground are dropped, since the model fills in values under the terrain. The view carries the `gpd`
+class for its canvas, so a `.gpd` rule also hits it: the GPD's stacked menu rows did, until 2026-12-22.
+The Altitude Menu's buttons share `.ab` with the ACL's 15 px alert boxes and must set their own width.
 
 **One station in two windows (`shared/eram-link.js`, `window.EramLink`).** The scope (R-side) and
 the EDST (D-side) open in two windows of one browser talk over a BroadcastChannel

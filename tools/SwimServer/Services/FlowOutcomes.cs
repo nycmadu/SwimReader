@@ -80,6 +80,13 @@ sealed class FlowOutcome
     public DateTime? StaMfxLast { get; set; }
     public DateTime? EtaMfxLast { get; set; }
 
+    /// <summary>What each source predicted for the runway at fixed times to go (added 2026-12-22 for
+    /// the accuracy page), keyed by <see cref="FlowOutcomeRecorder.LeadMarks"/>. Each value is
+    /// [taken, TBFM STA, TBFM ETA, TFMS ETA] in whole seconds after <see cref="First"/>, null where
+    /// that source had nothing. "To go" is read off TBFM's own runway time as it stood then, so the
+    /// snapshot is what a user looking at the display would have been told. Null on older lines.</summary>
+    public Dictionary<int, int?[]>? Leads { get; set; }
+
     // Joined at write time from TFMS (runway times) and SFDPS (EDCT).
     public DateTime? On { get; set; }
     public DateTime? Off { get; set; }
@@ -114,6 +121,11 @@ sealed class FlowOutcomeRecorder
     /// <summary>Oldest day kept on disk. At ~2-3 MB a day this is under a gigabyte.</summary>
     public const int KeepDays = 365;
     private const string PendingFile = "flow-pending.json";
+    /// <summary>Minutes to go at which the predictions are snapshotted (<see cref="FlowOutcome.Leads"/>).</summary>
+    public static readonly int[] LeadMarks = { 120, 90, 60, 45, 30, 20, 10 };
+    /// <summary>A snapshot is only taken this close below its mark. A flight first seen 40 minutes
+    /// out has no 60-minute prediction, and must not be given one.</summary>
+    public const double LeadSlackMin = 5;
 
     private readonly string _dir;
     private readonly Func<string, string, string?, FlowJoin?>? _join;
@@ -138,8 +150,9 @@ sealed class FlowOutcomeRecorder
     public int OpenCount { get { lock (_lock) return _open.Count; } }
     public long Written => Interlocked.Read(ref _written);
 
-    /// <summary>Fold one sample pass into the accumulators. Pure over its inputs (no I/O).</summary>
-    public void Observe(IEnumerable<FlowSample> samples, DateTime now)
+    /// <summary>Fold one sample pass into the accumulators. Pure over its inputs (no I/O).
+    /// <paramref name="tfmsEta"/> gives TFMS's current runway ETA for (callsign, destination).</summary>
+    public void Observe(IEnumerable<FlowSample> samples, DateTime now, Func<string, string, DateTime?>? tfmsEta = null)
     {
         lock (_lock)
             foreach (var s in samples)
@@ -154,7 +167,22 @@ sealed class FlowOutcomeRecorder
                     };
                 }
                 Fold(o, s, now);
+                TakeLead(o, s, now, tfmsEta);
             }
+    }
+
+    private static void TakeLead(FlowOutcome o, FlowSample s, DateTime now, Func<string, string, DateTime?>? tfmsEta)
+    {
+        if ((s.StaRwy ?? s.EtaRwy) is not { } due) return;
+        var toGo = (due - now).TotalMinutes;
+        foreach (var m in LeadMarks)
+        {
+            if (toGo > m || toGo <= m - LeadSlackMin) continue;
+            if (o.Leads?.ContainsKey(m) == true) return;   // the first look at each mark stands
+            int? Sec(DateTime? t) => t is { } v ? (int)Math.Round((v - o.First).TotalSeconds) : null;
+            (o.Leads ??= new())[m] = new[] { Sec(now), Sec(s.StaRwy), Sec(s.EtaRwy), Sec(tfmsEta?.Invoke(s.Aid, s.Apt)) };
+            return;
+        }
     }
 
     private static void Fold(FlowOutcome o, FlowSample s, DateTime now)
@@ -217,9 +245,9 @@ sealed class FlowOutcomeRecorder
     }
 
     /// <summary>One sampler pass: observe, close what settled, append it to the day file.</summary>
-    public void Tick(IEnumerable<FlowSample> samples, DateTime now)
+    public void Tick(IEnumerable<FlowSample> samples, DateTime now, Func<string, string, DateTime?>? tfmsEta = null)
     {
-        Observe(samples, now);
+        Observe(samples, now, tfmsEta);
         var done = TakeSettled(now);
         if (done.Count == 0) return;
         foreach (var g in done.GroupBy(o => DayOf(o)))
@@ -250,24 +278,36 @@ sealed class FlowOutcomeRecorder
 
     /// <summary>Every recorded FlowOutcome in the given day files, one per flight: a crash after an
     /// append but before the pending save closes the same flight twice (see
-    /// <see cref="JsonlFile.DistinctBy"/>).</summary>
-    public IEnumerable<FlowOutcome> Read(IEnumerable<string> days) =>
-        JsonlFile.DistinctBy(ReadAll(days), o => o.Aid + "|" + o.Apt + "|" + o.First.Ticks);
+    /// <see cref="JsonlFile.DistinctBy"/>). With <paramref name="apt"/>, only that airport's, and
+    /// the other airports' lines are skipped without being parsed.</summary>
+    public IEnumerable<FlowOutcome> Read(IEnumerable<string> days, string? apt = null) =>
+        JsonlFile.DistinctBy(ReadAll(days, apt), o => o.Aid + "|" + o.Apt + "|" + o.First.Ticks);
 
-    private IEnumerable<FlowOutcome> ReadAll(IEnumerable<string> days)
+    private IEnumerable<FlowOutcome> ReadAll(IEnumerable<string> days, string? apt)
     {
+        var needle = apt is null ? null : $"\"apt\":\"{apt}\"";
         foreach (var d in days)
         {
             var path = Path.Combine(_dir, d + ".jsonl");
             if (!File.Exists(path)) continue;
             foreach (var line in File.ReadLines(path))
             {
-                if (line.Length < 2) continue;
+                if (line.Length < 2 || (needle != null && !line.Contains(needle, StringComparison.Ordinal))) continue;
                 FlowOutcome? o = null;
                 try { o = JsonSerializer.Deserialize<FlowOutcome>(line, Json); } catch { }
-                if (o != null) yield return o;
+                if (o != null) yield return DropBadDelays(o);
             }
         }
+    }
+
+    /// <summary>Clears delays no real schedule can have (<see cref="TbfmBridge.MaxDelayMin"/>).
+    /// Files written before the bound existed hold a few from bad timestamps.</summary>
+    internal static FlowOutcome DropBadDelays(FlowOutcome o)
+    {
+        static double? Ok(double? v) => v is { } d && Math.Abs(d) > TbfmBridge.MaxDelayMin ? null : v;
+        o.FirstMin = Ok(o.FirstMin); o.LastMin = Ok(o.LastMin);
+        o.PeakMin = Ok(o.PeakMin); o.RwyPeakMin = Ok(o.RwyPeakMin);
+        return o;
     }
 
     /// <summary>Flights still being scheduled, for "today so far" (copies, safe to read).</summary>

@@ -11,7 +11,10 @@
 //   hello     {}                  a window opened; the others answer with their position
 //   vci       { gufi, callsign, on }  on-frequency set or cleared at one position
 //   vcistate  { list: [{ gufi, callsign }] }  the R-side's whole on-frequency list
-//   fdata     { gufi, callsign, h, s, poAck }  heading/speed and point-out acknowledgment
+//   fdata     { gufi, callsign, h, s, poAck, alt }  heading/speed, point-out acknowledgment and
+//             (from the R-side) an assigned/interim altitude entered there, as EDST writes it
+//   cmd       { id, cmd, fac, sec }  a command typed at the D-side, run by the R-side (the host)
+//   cmdreply  { id, feedback, ra }  its MCA feedback and Response Area lines
 //             (shared flight data) entered at either position; h and s carry no H/S prefix
 //   trial     { id, gufi, pts: [[lat, lon, label]] }  the D-side's trial plan (empty clears)
 //   mapclick  { lat, lon, tolNm }  a plain click on the scope's map (D-side direct-to pick)
@@ -26,6 +29,7 @@
     const ROLE = /\/eram\/edst/.test(location.pathname) ? 'dside' : 'rside';
     const handlers = {};
     let ch = null;
+    let peerAt = 0;     // when a message from the other position last arrived
     try { ch = new BroadcastChannel(NAME); } catch (e) { ch = null; }
 
     function read() {
@@ -42,6 +46,7 @@
         ch.onmessage = (ev) => {
             const m = ev.data;
             if (!m || m.from === ROLE) return;
+            peerAt = Date.now();
             for (const fn of handlers[m.type] || []) {
                 try { fn(m); } catch (e) { console.warn('[eram-link]', e); }
             }
@@ -87,5 +92,8 @@
         role: ROLE, available: !!ch, normSec,
         station: read, announce, send, on, openPartner, toggleFullscreen,
         hello() { send('hello', {}); },
+        // Whether the other position has been heard from in this window's life (a window that
+        // closed since is only found out when a request to it times out).
+        peerSeen: () => peerAt > 0,
     };
 })();

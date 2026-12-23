@@ -1152,6 +1152,13 @@ body.tb-bottom .tb-side-bar .tb-arrow-btn svg { transform: rotate(180deg); }
     min-width: 14px; background: #555; flex-shrink: 0;
 }
 .tb-side-bar.tb-right { flex: 1; }
+/* EDST (ours): opens the EDST for this sector; vertical, in the gray strip above the arrow. */
+.tb-side-bar .tb-dside-btn {
+    flex: 1; width: 14px; box-sizing: border-box; margin-bottom: 2px; border: 1px solid #ccc; background: #555;
+    color: #fff; font-size: 8px; line-height: 12px; writing-mode: vertical-rl; text-orientation: upright;
+    letter-spacing: -1px; display: flex; align-items: center; justify-content: center; cursor: pointer; user-select: none;
+}
+.tb-side-bar .tb-dside-btn:hover { background: #666; border-color: #fff; }
 .tb-side-bar .tb-arrow-btn {
     width: 14px; height: 34px; background: #555; border: 1px solid #ccc;
     display: flex; align-items: flex-end; justify-content: center;

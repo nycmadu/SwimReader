@@ -55,7 +55,10 @@ static class TfmsRoutes
         return (null, null);
     }
     private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, (DateTime At, object Body)> _complianceCache = new();
-    private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, (DateTime At, object Body)> _postOpsCache = new();
+    /// <summary>POET searches and charts re-read the post-ops day files, which can outrun Cloudflare's 100 s.</summary>
+    private static readonly SlowReports _postOps = new(fresh: TimeSpan.FromMinutes(5), patience: TimeSpan.FromSeconds(20),
+        staleLimit: TimeSpan.FromMinutes(10));
+    private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, (DateTime At, object Body)> _reviewCache = new();
 
     public static void Register(WebApplication app, ServerContext ctx)
     {
@@ -489,7 +492,7 @@ static class TfmsRoutes
         });
         // A what-if Airspace Flow Program over a TFMS FEA/FCA (AfpModel: FSM v8.4 C.4, which is
         // the GDP algorithm on entry times). start/end HHMM or ISO (default: the area's own window
-        // if still ahead, else the next hour for four hours); rates per hour of entries (default:
+        // if still ahead and no longer than a day, else the next hour for four hours); rates per hour of entries (default:
         // the demand's own hourly average, so a run with no rate shows the demand undelayed);
         // centers = non-exempt departure centers; exarr = exempt arrival airports; plus, ceiling,
         // popup, actype, carrier as for the GDP.
@@ -506,7 +509,7 @@ static class TfmsRoutes
                          : DemandChart.BinStart(now, 60).AddHours(1);
             var t0 = GdpModel.ParseTime(start, now) ?? defStart;
             var t1 = GdpModel.ParseTime(end, now)
-                     ?? (fca.End is { } fe && fe > t0 && start is null ? fe : t0.AddHours(4));
+                     ?? AfpModel.DefaultEnd(start is null ? fca.End : null, t0);
             while (t1 <= t0) t1 = t1.AddDays(1);
             if ((t1 - t0).TotalHours > 24) return Results.BadRequest(new { error = "program longer than 24 h" });
             var rateList = GdpModel.ParseRates(rates);
@@ -765,6 +768,8 @@ static class TfmsRoutes
 
         // The pages. Stamped like /nas so a returning browser never keeps an old build.
         app.MapGet("/tfm/demand", (HttpContext c) => StampedPage(c, "demand.html"));
+        app.MapGet("/tfm/review", (HttpContext c) => StampedPage(c, "review.html"));
+        app.MapGet("/tfm/review/{apt:regex(^[A-Za-z0-9]+$)}", (HttpContext c, string apt) => StampedPage(c, "review.html"));
         app.MapGet("/tfm/advisories", (HttpContext c) => StampedPage(c, "advisories.html"));
         app.MapGet("/tfm/compliance", (HttpContext c) => StampedPage(c, "compliance.html"));
         app.MapGet("/tfm/prd", (HttpContext c) => StampedPage(c, "prd.html"));
@@ -776,12 +781,52 @@ static class TfmsRoutes
         app.MapGet("/api/tfms/time-types", () => Results.Json(
             TfmsBridge.TimeTypeValues.OrderByDescending(kv => kv.Value).ToDictionary(kv => kv.Key, kv => kv.Value), ctx.JsonOpts));
 
+        // Demand vs. capacity after the fact (DemandHistory): recorded hours, forecast at ?lead=
+        // hours ahead against the rate in force and what landed (?side=dep: departed). An hour is
+        // written once and never changes, so answers are cached 5 min.
+        app.MapGet("/api/tfm/demand-review", (HttpContext c) => Review(c, null));
+        app.MapGet("/api/tfm/demand-review/{apt}", (HttpContext c, string apt) =>
+        {
+            var lid = NasRoutes.Lid(apt.Trim().ToUpperInvariant());
+            return lid.Length is < 2 or > 4 || !lid.All(char.IsAsciiLetterOrDigit) ? Results.BadRequest() : Review(c, lid);
+        });
+        IResult Review(HttpContext c, string? lid)
+        {
+            if (ctx.DemandHistory is not { } hist) return Results.Json(new { enabled = false }, ctx.JsonOpts);
+            var qs = c.Request.Query;
+            int days = int.TryParse(qs["days"], out var d) ? Math.Clamp(d, 1, 30) : 7;
+            int lead = DemandHistory.Leads[DemandReview.LeadIndex(int.TryParse(qs["lead"], out var l) ? l : 2)];
+            bool arr = qs["side"] != "dep";
+            var key = $"{lid}|{days}|{lead}|{arr}";
+            var now = DateTime.UtcNow;
+            if (_reviewCache.TryGetValue(key, out var hit) && now - hit.At < TimeSpan.FromMinutes(5)) return Results.Json(hit.Body, ctx.JsonOpts);
+            object body;
+            if (lid is null) body = DemandReview.Summary(hist.Read(now.AddDays(-days)), lead, arr, days);
+            else
+            {
+                var tzName = AirportTimeZone.For(ctx.FindAirport?.Invoke(lid));
+                TimeZoneInfo? tz = null;
+                if (tzName != null) { try { tz = TimeZoneInfo.FindSystemTimeZoneById(tzName); } catch { tzName = null; } }
+                // Whole local days: today so far and the days-1 before it.
+                var local = tz is null ? now : TimeZoneInfo.ConvertTimeFromUtc(now, tz);
+                var from = now - local.TimeOfDay - TimeSpan.FromDays(days - 1);
+                body = DemandReview.Airport(lid, hist.Read(from, lid), lead, arr, days, tz, tzName);
+            }
+            if (_reviewCache.Count > 200) _reviewCache.Clear();
+            _reviewCache[key] = (now, body);
+            return Results.Json(body, ctx.JsonOpts);
+        }
+
         // POET-style post-ops history (PostOpsRecorder): grouped planned-vs-actual summaries plus
         // the matching legs. Cached 5 min per query; LADD callsigns are dropped unless revealed.
+        // A slow read answers {building:true} and the page asks again. info=1: only the days on file.
         app.MapGet("/api/tfm/postops", async (HttpContext c) =>
         {
             if (ctx.PostOps is null) return Results.Json(new { enabled = false }, ctx.JsonOpts);
             var qs = c.Request.Query;
+            object? Available() => ctx.PostOps.Days(PostOpsRecorder.KeepDays) is { Count: > 0 } all
+                ? new { first = all[^1], last = all[0] } : null;
+            if (qs["info"] == "1") return Results.Json(new { enabled = true, available = Available() }, ctx.JsonOpts);
             int days = int.TryParse(qs["days"], out var dd) ? Math.Clamp(dd, 1, PostOpsRecorder.KeepDays) : 1;
             string by = PostOpsReport.ParseBy(qs["by"]);
             // Each field may list several values (POET: any of them), comma-separated.
@@ -834,14 +879,16 @@ static class TfmsRoutes
             if (spec != null) { from = spec.From.AddDays(-1).ToString("yyyy-MM-dd", CultureInfo.InvariantCulture); to = spec.To.AddDays(1).ToString("yyyy-MM-dd", CultureInfo.InvariantCulture); }
             var key = $"{days}|{from}|{to}|{by}|{q}|{group}|{limit}|{reveal}|{Rules(xc)}|{Rules(dq)}|{offt}|{ont}|{bin}|{asJson}";
             var now = DateTime.UtcNow;
-            if (!_postOpsCache.TryGetValue(key, out var hit) || now - hit.At > TimeSpan.FromMinutes(5))
+            var answer = await _postOps.Get(key, () =>
             {
                 object? air = null;
-                bool noCache = false;
+                bool partial = false;
                 Func<PostOpsFlight, bool> inAir = _ => true;
                 if (spec != null)
                 {
-                    var load = await PoetTrackHours(spec.From, spec.To, spec.Alg is "sector" or "center");
+                    // Blocking is fine here: SlowReports runs this on a thread of its own.
+                    var load = PoetTrackHours(spec.From, spec.To, spec.Alg is "sector" or "center").GetAwaiter().GetResult();
+                    partial = load.Pending > 0;
                     var fixes = new Dictionary<string, (double, double)>();
                     if (spec.Alg == "fix" && ctx.GetNasr() is { } nasr)
                         foreach (var f in spec.Items)
@@ -857,7 +904,6 @@ static class TfmsRoutes
                         alg = spec.Alg, hits = hits.Count, pendingHours = load.Pending, unrecordedHours = load.Unrecorded,
                         unknownFixes = spec.Alg == "fix" ? spec.Items.Where(f => !fixes.ContainsKey(f)).ToList() : null,
                     };
-                    noCache = load.Pending > 0;
                 }
                 // from=/to= (yyyy-MM-dd, UTC day of arrival) pick a date range; else the newest `days`.
                 var d = from != null || to != null
@@ -865,7 +911,7 @@ static class TfmsRoutes
                         .Where(x => (from == null || string.CompareOrdinal(x, from) >= 0) && (to == null || string.CompareOrdinal(x, to) <= 0))
                         .ToList()
                     : ctx.PostOps.Days(days);
-                var legs = ctx.PostOps.Read(d)
+                var legs = ctx.PostOps.Read(d, line => PostOpsReport.MayMatch(line, q))
                     .Where(f => PostOpsReport.Matches(f, q) && (reveal || !LaddService.IsBlocked(f.Aid, null)))
                     .Where(f => PostOpsReport.InWindow(f.Off, offt) && PostOpsReport.InWindow(f.On, ont) && PostOpsReport.Select(f, xc))
                     .Where(f => group == null || PostOpsReport.KeyOf(f, by, bin) == group)
@@ -901,18 +947,17 @@ static class TfmsRoutes
                         dq = bad.Contains(f) ? true : (bool?)null,
                     };
                 }).ToList();
-                if (_postOpsCache.Count > 100) _postOpsCache.Clear();
-                hit = (now, new
+                return (partial, Body: (object)new
                 {
                     enabled = true, ts = now.ToString("o"), days = d, dayCount = days, by,
                     open = ctx.PostOps.OpenCount, total = legs.Count, group, airspace = air,
-                    available = ctx.PostOps.Days(PostOpsRecorder.KeepDays) is { Count: > 0 } all
-                        ? new { first = all[^1], last = all[0] } : null,
+                    available = Available(),
                     overall, groups, flights = list,
                 });
-                if (!noCache) _postOpsCache[key] = hit;
-            }
-            return Results.Json(hit.Body, ctx.JsonOpts);
+            });
+            if (answer is not (bool part, { } body)) return Results.Json(new { building = true }, ctx.JsonOpts);
+            if (part) _postOps.Forget(key);   // some track hours were still pending: work it out again next time
+            return Results.Json(body, ctx.JsonOpts);
         });
 
         // POET Advanced Charts (guide pp 30-39). c=sector|center: Sector or Center Volume from the
@@ -950,34 +995,38 @@ static class TfmsRoutes
             var days = ctx.PostOps.Days(PostOpsRecorder.KeepDays).Where(x =>
                 string.CompareOrdinal(x, from.AddDays(-1).ToString("yyyy-MM-dd", CultureInfo.InvariantCulture)) >= 0
                 && string.CompareOrdinal(x, to.AddDays(1).ToString("yyyy-MM-dd", CultureInfo.InvariantCulture)) <= 0).ToList();
-            var legs = ctx.PostOps.Read(days).Where(f => reveal || !LaddService.IsBlocked(f.Aid, null)).ToList();
-            bool In(DateTime? t) => t is { } x && x >= from && x < to;
-            if (chart is "act" or "filed")
+            string? apt = chart is "act" or "filed" ? items.FirstOrDefault() : null;
+            if (apt == null && chart is ("act" or "filed")) return Results.BadRequest(new { error = "enter an airport" });
+            apt = HeatmapRoutes.Lid(apt);
+            var body = await _postOps.Get($"adv|{chart}|{from:o}|{to:o}|{bin}|{apt}|{reveal}", () =>
             {
-                var apt = items.FirstOrDefault();
-                if (apt == null) return Results.BadRequest(new { error = "enter an airport" });
-                apt = HeatmapRoutes.Lid(apt);
-                bool act = chart == "act";
-                int n = labels.Count;
-                var arr = new int[n]; var dep = new int[n];
-                foreach (var f in legs)
+                var legs = ctx.PostOps.Read(days).Where(f => reveal || !LaddService.IsBlocked(f.Aid, null)).ToList();
+                bool In(DateTime? t) => t is { } x && x >= from && x < to;
+                if (chart is "act" or "filed")
                 {
-                    var on = act ? f.On : f.PlanOn; var off = act ? f.Off : f.PlanOff;
-                    if (HeatmapRoutes.Lid(f.Arr) == apt && In(on)) arr[Math.Min(n - 1, (int)((on!.Value - from).TotalMinutes / bin))]++;
-                    if (HeatmapRoutes.Lid(f.Dep) == apt && In(off)) dep[Math.Min(n - 1, (int)((off!.Value - from).TotalMinutes / bin))]++;
+                    bool act = chart == "act";
+                    int n = labels.Count;
+                    var arr = new int[n]; var dep = new int[n];
+                    foreach (var f in legs)
+                    {
+                        var on = act ? f.On : f.PlanOn; var off = act ? f.Off : f.PlanOff;
+                        if (HeatmapRoutes.Lid(f.Arr) == apt && In(on)) arr[Math.Min(n - 1, (int)((on!.Value - from).TotalMinutes / bin))]++;
+                        if (HeatmapRoutes.Lid(f.Dep) == apt && In(off)) dep[Math.Min(n - 1, (int)((off!.Value - from).TotalMinutes / bin))]++;
+                    }
+                    return (object)new
+                    {
+                        chart, bin, labels, airport = apt,
+                        series = new object[] { new { name = "Arrival Load", values = arr }, new { name = "Departure Load", values = dep } },
+                    };
                 }
-                return Results.Json(new
-                {
-                    chart, bin, labels, airport = apt,
-                    series = new object[] { new { name = "Arrival Load", values = arr }, new { name = "Departure Load", values = dep } },
-                }, ctx.JsonOpts);
-            }
-            var top = legs.Where(f => In(f.On))
-                .Where(f => chart == "hold" ? f.Hold : PostOpsReport.Of(f).FixChanged)
-                .GroupBy(f => HeatmapRoutes.Lid(f.Arr) ?? f.Arr)
-                .Select(g => new { airport = g.Key, flights = g.Count() })
-                .OrderByDescending(x => x.flights).ThenBy(x => x.airport).Take(10).ToList();
-            return Results.Json(new { chart, top }, ctx.JsonOpts);
+                var top = legs.Where(f => In(f.On))
+                    .Where(f => chart == "hold" ? f.Hold : PostOpsReport.Of(f).FixChanged)
+                    .GroupBy(f => HeatmapRoutes.Lid(f.Arr) ?? f.Arr)
+                    .Select(g => new { airport = g.Key, flights = g.Count() })
+                    .OrderByDescending(x => x.flights).ThenBy(x => x.airport).Take(10).ToList();
+                return new { chart, top };
+            });
+            return Results.Json(body ?? new { building = true }, ctx.JsonOpts);
         });
 
         // POET FCA/FEA Data Viewer (guide pp 15-19, Figures 14-15): the flow areas on file
@@ -1167,10 +1216,10 @@ static class TfmsRoutes
                 var v = t.DiversionIndicator;
                 if (string.IsNullOrWhiteSpace(v)) continue;
                 values[v] = values.TryGetValue(v, out var n) ? n + 1 : 1;
-                if (string.Equals(v, "NO_DIVERSION", StringComparison.OrdinalIgnoreCase)) continue;
+                if (!DemandChart.IsDiverted(v)) continue;
                 if (string.IsNullOrEmpty(t.Callsign)) continue;
                 if (!reveal && LaddService.IsBlocked(t.Callsign, null)) continue;
-                diverting.Add(new { acid = t.Callsign, dep = t.DepArpt, arr = t.ArrArpt, indicator = v, etd = t.Etd, eta = t.Eta });
+                diverting.Add(new { acid = t.Callsign, dep = t.DepArpt, arr = t.ArrArpt, indicator = v, dvrec = DemandChart.Dvrec(v), etd = t.Etd, eta = t.Eta });
             }
             return Results.Json(new
             {

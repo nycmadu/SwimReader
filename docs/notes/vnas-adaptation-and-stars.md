@@ -201,6 +201,17 @@ The picker's live position chips launch with `?tcp=`, since you can't type `.SO`
 exists. Verified: PCT no-tcp → `[1,2,3,4,5,6]` (flagged `activeMapGroupIsDefault`), `?tcp=3M` →
 `[22,23,24,25,3,26]`, `?tcp=1K` → `[37,38,39,40,4,3]`, all matching vNAS exactly.
 
+**An area needs a group too (2026-12-22).** Opening `?area=` without `?tcp=` still bound group 0,
+so PCT's Mount Vernon showed Chesapeake's maps. vNAS links an area to a map group only through its
+positions (`position.areaId` + `tcpId`, then `mapGroup.tcps`), and a tower area's positions sit under the
+tower's own facility (DCA), so `StarsBridge.AreaPositions` collects them across the ARTCC and
+`stars/maps.js pickGroup` decides. Over all 213 facilities, 648 areas: 559 resolve this way (35
+have positions in more than one group, starred wins); 89 have no usable position. `?tcp=` alone
+now also picks that position's area, and saved maps/center are kept per area. The slot count was
+wrong as well: a group has 38 (6 + 32), and stopping at 32 hid 441 bound buttons (345 in
+slots 33-36 at 63 facilities, 96 in 37-38 at 40), such as PCT Mount Vernon's 702, 703 and
+705-708.
+
 **A dead alias sat behind this.** `mapButtonAssignments` was bound once at module load, but both
 `selectMapGroup` and `loadProfileMaps` **reassign** `activeMapIds` rather than mutating it — so
 the alias pointed at a dead array from the first rebind. `applyProfile()` wrote a vNAS JSON
@@ -562,3 +573,22 @@ advances, so the 240 s health escalation fired and stopped the process — on a 
 now returns early when SFDPS was never started (no `SFDPS_USER`, or `FeedGuard.LiveFeed` false).
 A no-op in production, where both are true, and it is what makes verifying a change locally
 possible at all.
+
+## ARTCC documents live on disk, not in memory (2026-12-22)
+
+The STARS picker took 31-45 s to list a center's facilities the first time, then 0.15-0.8 s (live
+site, six centers; ERAM and ASDE-X pickers about 1 s). vNAS was not the cause: it served the same
+documents in under 0.5 s to a PC, and the server had been up two hours, long past its own preload.
+What fits is swap: 24 parsed documents (15 MB as JSON) sat idle, and walking one faulted it back
+from the SD card page by page. That was inferred from the timings, not measured on the Pi.
+
+- `StarsBridge.GetArtccAsync` saves each document to `<crc-export>/_artccs/{id}.json` and parses it
+  on demand. The disk copy counts only if fetched since the last refresh. If it cannot be saved, it
+  is held in memory as before.
+- A small index per center (facility ids, names, areas, internal airports) stays in memory and
+  answers the picker and the scope route's facility check. A refresh keeps the old one until its
+  replacement has loaded, so nobody waits on a download. Every center is loaded right after a refresh.
+- The picker shows its rows without waiting for the video map count, and binds their clicks before
+  it asks for profiles. Both of those took 3-5 s cold, and the rows used to be drawn but dead.
+- **Don't cache a parsed ARTCC document again.** If something needs a field from it often, add the
+  field to the index.

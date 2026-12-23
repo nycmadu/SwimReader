@@ -23,18 +23,20 @@
     // product: { win(url) → window name }   picker: the picker page opened here first.
     // ws: a TMU workstation application key (tfmws/ws.js APPS), opened as a window on this desktop.
     // ask: 'apt' asks for an airport first.
+    // svg: the app's own drawing, desktop/icons/{svg}.svg. icon: a shared one drawn in desktop.css.
     const P = (o) => ({ kind: 'product', ...o });
     const W = (o) => ({ kind: 'web', ...o });
     const TMU = (k, name, o) => ({ kind: 'tmu', k: 'ws-' + k, name, ws: k, icon: 'wsicon', ...o });
+    const DOC = { icon: 'doc' };   // the workstation's web pages (reports, advisories), not X programs
     const GROUPS = [
         { name: 'Scopes', apps: [
-            P({ k: 'eram', name: 'ERAM', icon: 'scope eram', picker: '/eram', desc: 'En route center radar for any ARTCC sector' }),
-            P({ k: 'edst', name: 'EDST', icon: 'tool', url: '/eram/edst', desc: 'ERAM D-side lists, conflict probe and GPD' }),
-            P({ k: 'stars', name: 'STARS', icon: 'scope', picker: '/stars', desc: 'Terminal approach radar for any TRACON' }),
-            P({ k: 'asdex', name: 'ASDE-X', icon: 'scope asdex', picker: '/asdex', desc: 'Airport surface radar' }),
+            P({ k: 'eram', name: 'ERAM', svg: 'eram', picker: '/eram', desc: 'En route center radar for any ARTCC sector' }),
+            P({ k: 'edst', name: 'EDST', svg: 'edst', url: '/eram/edst', desc: 'ERAM D-side lists, conflict probe and GPD' }),
+            P({ k: 'stars', name: 'STARS', svg: 'stars', picker: '/stars', desc: 'Terminal approach radar for any TRACON' }),
+            P({ k: 'asdex', name: 'ASDE-X', svg: 'asdex', picker: '/asdex', desc: 'Airport surface radar' }),
         ] },
         { name: 'Traffic Management', apps: [
-            TMU('webtop', 'TMU Workstation', { k: 'tmu', desc: 'The thin client webtop: start the TSD and FSM. TBFM, TFDM and the reports are in this menu' }),
+            TMU('webtop', 'Thin Client Webtop', { k: 'tmu', icon: 'web', desc: 'The Secure Global Desktop webtop: start, suspend and end the TSD and FSM' }),
             P({ k: 'tmutab', name: 'TMU Workstation in Its Own Tab', icon: 'wsicon', url: '/tfm/ws', desc: 'The workstation as a full desktop of its own' }),
             '-',
             TMU('tsd', 'Traffic Situation Display'), TMU('fsm', 'Flight Schedule Monitor'), TMU('monitor', 'NAS Monitor'),
@@ -43,44 +45,52 @@
             TMU('tgui', 'TBFM Timeline GUI (TGUI)...'), TMU('pgui', 'TBFM Planview GUI (PGUI)...'), TMU('tbfmboard', 'TBFM Arrival Board...'),
             TMU('tfdm', 'TFDM Surface Manager...'),
             '-',
-            TMU('advzy', 'ATCSCC Advisories'), TMU('rtfsa', 'RT-FSA'), TMU('report', 'Metering Report'),
-            TMU('prd', 'Preferred Route Check'), TMU('poet', 'Post-Ops (POET)'), TMU('dvrec', 'Diversion Recovery'),
+            TMU('advzy', 'ATCSCC Advisories', DOC), TMU('rtfsa', 'RT-FSA', DOC), TMU('report', 'Metering Report', DOC),
+            TMU('accuracy', 'Prediction Accuracy', DOC), TMU('review', 'Demand vs. Capacity Review', DOC),
+            TMU('prd', 'Preferred Route Check', DOC), TMU('poet', 'Post-Ops (POET)'), TMU('dvrec', 'Diversion Recovery', DOC),
         ] },
         { name: 'Tower', apps: [
-            P({ k: 'fdio', name: 'FDIO', icon: 'tool', url: '/fdio', desc: 'Flight strip printer and FDIO terminal' }),
-            P({ k: 'tdlspos', name: 'TDLS Clearance Delivery...', icon: 'tool', ask: 'apt', url: p => '/tdls/' + lid(p.apt).toLowerCase() + '/position' }),
+            P({ k: 'fdio', name: 'FDIO', svg: 'fdio', url: '/fdio', desc: 'Flight strip printer and FDIO terminal' }),
+            P({ k: 'tdlspos', name: 'TDLS Clearance Delivery...', svg: 'tdls', ask: 'apt', desc: 'TDLS clearance delivery position: PDC and DCL for one airport', url: p => '/tdls/' + lid(p.apt).toLowerCase() + '/position' }),
             P({ k: 'dsp', name: 'Departure Spacing Program', icon: 'tool', url: '/dsp/phl' }),
             '-',
-            W({ k: 'tdls', name: 'TDLS Clearances', url: '/tdls', desc: 'Datalink clearances and tower departures, live or any past day' }),
+            W({ k: 'tdls', name: 'TDLS Clearances', svg: 'tdls-clearances', url: '/tdls', desc: 'Datalink clearances and tower departures, live or any past day' }),
         ] },
         { name: 'Flights', apps: [
-            W({ k: 'track', name: 'Track a Flight', url: '/track' }),
-            W({ k: 'table', name: 'Flight Table', url: '/flight-table' }),
-            W({ k: 'nas', name: 'NAS Map', url: '/nas' }),
-            W({ k: 'sectors', name: 'Sectors', url: '/sectors' }),
-            W({ k: 'dispatch', name: 'Route Finder', url: '/dispatch' }),
-            W({ k: 'heatmap', name: 'Traffic Heatmap', url: '/heatmap' }),
-            W({ k: 'incidents', name: 'Incident Archive', url: '/incidents' }),
+            W({ k: 'track', name: 'Track a Flight', svg: 'track', url: '/track' }),
+            W({ k: 'table', name: 'Flight Table', svg: 'table', url: '/flight-table' }),
+            W({ k: 'nas', name: 'NAS Map', svg: 'nas', url: '/nas' }),
+            W({ k: 'sectors', name: 'Sectors', svg: 'sectors', url: '/sectors' }),
+            W({ k: 'dispatch', name: 'Route Finder', svg: 'dispatch', url: '/dispatch' }),
+            W({ k: 'heatmap', name: 'Traffic Heatmap', svg: 'heatmap', url: '/heatmap' }),
+            W({ k: 'incidents', name: 'Incident Archive', svg: 'incidents', url: '/incidents' }),
         ] },
         { name: 'Airports and Weather', apps: [
-            W({ k: 'airport', name: 'Airport Ops', url: '/airport' }),
-            W({ k: 'itws', name: 'ITWS', url: '/itws' }),
+            W({ k: 'airport', name: 'Airport Ops', svg: 'airport', url: '/airport' }),
+            W({ k: 'itws', name: 'ITWS', svg: 'itws', url: '/itws' }),
         ] },
         { name: 'Research', apps: [
-            W({ k: 'airlines', name: 'Airline Research', url: '/airlines', icon: 'doc' }),
-            W({ k: 'airports', name: 'Airport Research', url: '/airports', icon: 'doc' }),
-            W({ k: 'aircraft', name: 'Aircraft DB', url: '/aircraft', icon: 'doc' }),
-            W({ k: 'scratch', name: 'Scratchpads', url: '/scratchpads' }),
-            W({ k: 'api', name: 'API Reference', url: '/api-docs/', icon: 'doc' }),
+            W({ k: 'airlines', name: 'Airline Research', url: '/airlines', svg: 'airlines' }),
+            W({ k: 'airports', name: 'Airport Research', url: '/airports', svg: 'airports' }),
+            W({ k: 'aircraft', name: 'Aircraft DB', url: '/aircraft', svg: 'aircraft' }),
+            W({ k: 'scratch', name: 'Scratchpads', svg: 'scratch', url: '/scratchpads' }),
+            W({ k: 'api', name: 'API Reference', url: '/api-docs/', svg: 'api' }),
         ] },
     ];
     const APPS = {};
     GROUPS.forEach(g => g.apps.forEach(a => { if (a !== '-') APPS[a.k] = a; }));
-    const ON_DESKTOP = ['eram', 'edst', 'stars', 'asdex', 'tmu', 'fdio', 'track', 'table', 'nas', 'airport'];
+    const ON_DESKTOP = ['eram', 'edst', 'stars', 'asdex', 'folder:tmu', 'fdio', 'tdlspos', 'track', 'table', 'nas', 'airport'];
     // Down the right edge (user 12-21): the research pages, then a folder for the odds and ends
     // (user: "for the more random ones we can have them in a folder"). '|' starts a new column.
+    // The TMU Workstation icon is a folder of every workstation tool (user 12-22: "more than that
+    // default page, maybe like a folder with all the tools inside"); the webtop is one item in it.
     const FOLDERS = {
         tools: { name: 'Other Tools', apps: ['scratch', 'incidents', 'sectors', 'heatmap', 'tdls', 'itws', 'api'] },
+        tmu: {
+            name: 'TMU Workstation', icon: 'folder tmu', w: 640, h: 470,
+            desc: 'Every TMU workstation tool: TSD, FSM, TBFM, TFDM and the TFM reports',
+            apps: GROUPS.find(g => g.name === 'Traffic Management').apps.filter(a => a !== '-').map(a => a.k),
+        },
     };
     const ON_DESKTOP_RIGHT = ['airlines', 'airports', 'aircraft', 'dispatch', 'folder:tools'];
 
@@ -313,9 +323,16 @@
             if (dir.includes('n')) { hh = Math.max(90, h0 - dy); y = Math.max(0, y0 + h0 - hh); }
             Object.assign(el.style, { left: x + 'px', top: y + 'px', width: ww + 'px', height: hh + 'px' });
         };
-        const up = () => { shield.hidden = true; removeEventListener('pointermove', mv); removeEventListener('pointerup', up); };
+        // pointercancel too: the browser can take a touch over, and a shield left up blocks every tap.
+        const up = () => {
+            shield.hidden = true;
+            removeEventListener('pointermove', mv);
+            removeEventListener('pointerup', up);
+            removeEventListener('pointercancel', up);
+        };
         addEventListener('pointermove', mv);
         addEventListener('pointerup', up);
+        addEventListener('pointercancel', up);
     }
     $('showDesk').onclick = () => {
         const ws = window.TfmWs && window.TfmWs.minimizeAll ? window.TfmWs : null;
@@ -463,7 +480,7 @@
     }
     document.querySelectorAll('.pmenu').forEach(b => {
         b.addEventListener('click', () => openPanelMenu(b));
-        b.addEventListener('pointerenter', () => { if (menuOwner && menuOwner.classList.contains('pmenu') && menuOwner !== b) openPanelMenu(b); });
+        b.addEventListener('pointerenter', e => { if (e.pointerType !== 'touch' && menuOwner && menuOwner.classList.contains('pmenu') && menuOwner !== b) openPanelMenu(b); });
     });
     document.addEventListener('pointerdown', e => { if (!e.target.closest('.gmenu') && !e.target.closest('.pmenu') && !e.target.closest('.bm')) hideMenu(); });
     addEventListener('keydown', e => { if (e.key === 'Escape') hideMenu(); });
@@ -471,7 +488,8 @@
     // ── Desktop launchers ──────────────────────────────────────────────────
     // A desktop folder: a file-manager window of launchers, one per folder.
     function folderApp(f) {
-        return { k: 'folder:' + f, name: FOLDERS[f].name, icon: 'folder', desc: 'A folder of the smaller tools', folder: f };
+        const d = FOLDERS[f];
+        return { k: 'folder:' + f, name: d.name, icon: d.icon || 'folder', desc: d.desc || 'A folder of the smaller tools', folder: f };
     }
     function openFolder(f) {
         const def = FOLDERS[f];
@@ -487,18 +505,27 @@
         const view = body.querySelector('.fmview');
         for (const k of def.apps) view.appendChild(launcher(APPS[k], view));
         view.addEventListener('pointerdown', e => { if (e.target === view) view.querySelectorAll('.sel').forEach(x => x.classList.remove('sel')); });
-        place(w, 470, 300);
+        place(w, def.w || 470, def.h || 300);
         paint(w); focus(w);
     }
     function launcher(a, scope) {
         const d = document.createElement('div');
         d.className = 'dicon';
         d.tabIndex = 0;
-        d.innerHTML = `<div class="img ${a.icon || 'web'}"></div><div class="lbl"></div>`;
-        d.querySelector('.lbl').textContent = a.name;
+        d.innerHTML = `<div class="img ${a.svg ? 'svg' : a.icon || 'web'}"></div><div class="lbl"></div>`;
+        if (a.svg) d.querySelector('.img').style.backgroundImage = `url(/desktop/icons/${a.svg}.svg)`;
+        d.querySelector('.lbl').textContent = a.name.replace(/\.\.\.$/, '');
         d.title = (a.desc ? a.desc + '. ' : '') + 'Double-click to open.';
-        d.addEventListener('pointerdown', () => { scope.querySelectorAll('.dicon.sel').forEach(x => x.classList.remove('sel')); d.classList.add('sel'); });
-        d.addEventListener('dblclick', () => launch(a));
+        // A finger opens with one tap: touch browsers don't reliably send dblclick, so a phone in
+        // "desktop site" mode or a tablet could open nothing. A mouse or pen still double-clicks.
+        let touch = false, tapped = 0;
+        d.addEventListener('pointerdown', e => { touch = e.pointerType === 'touch'; scope.querySelectorAll('.dicon.sel').forEach(x => x.classList.remove('sel')); d.classList.add('sel'); });
+        d.addEventListener('click', e => {
+            if (!touch || e.timeStamp - tapped < 700) return;   // the second tap of a double tap
+            tapped = e.timeStamp;
+            launch(a);
+        });
+        d.addEventListener('dblclick', () => { if (!touch) launch(a); });
         d.addEventListener('keydown', e => { if (e.key === 'Enter') launch(a); });
         return d;
     }

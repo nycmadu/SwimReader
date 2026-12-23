@@ -22,7 +22,8 @@ features and points there; it does not repeat it.
 | SSA content | 409 Fig 2-24 | REAL | |
 | Ownership colors (white owned, green other, cyan, yellow PO, red CA) | CRC | CRC | 409 is silent on exact shades |
 | Emergency SPC colors only its own two characters | CRC | CRC | DGScope reddened the block; dropped |
-| F1-F11 key layout | CRC | CRC | Owner's choice 2026-12-20 (G25). F12 = AR and Insert = SIGN ON per 409 |
+| F1-F11 key layout | CRC | CRC | Owner's choice 2026-12-20 (G25) |
+| SIGN ON on F12 (also Insert); AR on Shift+F12 | 409 App. D Tables D-1, D-2: AR on F12, SIGN ON on Insert | OURS | Owner's choice 2026-12-22 (G24): F12 signs on, as in DGScope. The manual's Insert works too |
 | CA key Ctrl+F11 | 409 keyboard has CA on F11 | APPROX | F11 kept for the browser and CRC layout (G29) |
 | Table D-3 keys: Shift+F2 SITE, Shift+F3 WX, Shift+F6 LDR, Shift+F10 RR, Page Up MAP, Page Down RANGE | 409 App. D Table D-3 p. D-4; §4.2.1, §4.6, §4.14.3, §6.1.1, §4.5.1, §4.4.1 | REAL | The key puts its label in the Preview area and the value runs on Enter, with the manual's error messages. LDR takes the length straight after the key instead of going through the DCB button (G25). Map numbers above 749 are accepted because vNAS adapts them. SITE accepts + (the feed is already fused) and answers RDR UNAVAIL for single sensors and Multi-sensor |
 | Table D-3 keys: Shift+F1 CORE, Shift+F5 BRITE, Shift+F8 CHAR SIZE, Home CNTR, Delete CLEAR | 409 App. D Table D-3; §4.9.2, §4.10, §4.9.1, §4.4.3, §2.5 | REAL | CORE clears the Preview area like F I *; BRITE and CHAR SIZE open their submenus; CNTR toggles the default center (OFF CNTR); CLEAR does what Esc does |
@@ -32,7 +33,7 @@ features and points there; it does not repeat it.
 | CA area types 1-4 and suppression zones | 409 §2.16.3, §8.4-8.5 | APPROX | Manual gives no numbers; separations from JO 7110.65 5-5-4; type 2 reaches 20 NM so parallel finals are covered (G30) |
 | Coast/Suspend list | 409 | REAL | G21 |
 | LA/CA/MCI list | 409 | REAL | G23 |
-| Restriction areas, workstation notes (F12 AR) | 409 | REAL | G24 |
+| Restriction areas, workstation notes (Shift+F12 AR) | 409 | REAL | G24 |
 | Quick look, requested altitude, F I * | 409 | REAL | G25 |
 | Implied entry on a slewed track: scratchpad 1 (2-4 chars, reserved words and 3 numerals refused ILL SCR), +text scratchpad 2, ddd pilot-reported altitude (ILL FNCT with Mode C; `*` in the handoff column), +ddd assigned altitude (A### on line 3), ++ddd requested altitude, n/type with * and ** fills, 000 clears | 409 §5.6.2-5.6.3, Table 5-15 | APPROX | Altitudes are local to the browser (G33); DGScope's "3 chars = scratchpad" and "4 chars + = scratchpad 2" rules removed |
 | Implied quick look: TCP [+] Enter toggles, own TCP Enter lists | 410 p.9; 409 §6.13.11-12 | REAL | Bare `Q<pos>` and bare `Y` scratchpad were DGScope forms with no source and are removed (MULTI FUNC Q / Y remain) |
@@ -45,7 +46,7 @@ features and points there; it does not repeat it.
 | MULTI FUNC 9 and other letters with no handler | 410 (9 is DoD, supervisor) | GRAYED | ILL FNCT |
 | Unrecognized command | 409 §2.15 | REAL | FORMAT (was silent) |
 | Emergency airports / hospital list | 409 §7.1-7.7 | APPROX | NASR stand-ins (G31) |
-| Video maps and map groups per position | vNAS adaptation | CRC | |
+| Video maps and map groups per position and area | vNAS adaptation (mapGroups, tcps, positions); CRC STARS docs, Video Maps | CRC | The signed-on TCP's group, else the group of the open area's positions, else the first group (G36). Maps flagged always visible are always drawn; the Top-Down-only ones (airport diagrams) are left out, as we have no Top-Down mode |
 | Handoffs, point outs | 409 / CRC | APPROX | Local only, nothing is sent (G18) |
 | ATPA volumes | 409 §8 (p. 8-53 to 8-57) | APPROX | No FAA adaptation: the volumes come from the facility's DGScope ScopeServer profile (PCT has one; others have none, and ATPA stays off there). No per-TCP "of interest" adaptation, so every profile volume counts (G19, G33) |
 | CRDA | 409 | GRAYED | No published runway-pair adaptation (G19) |
@@ -71,7 +72,10 @@ features and points there; it does not repeat it.
 | History trail and fused-track symbol colors | 409 App. B Table B-1 | REAL | History 1-5: 30,80,200 / 70,70,170 / 50,50,130 / 40,40,110 / 30,30,90 (5 also for 6-10); fused-track symbol 30,120,255. The palette was never wired, so every dot was the fused-track blue, and DGScope's slot 0 held that blue too. Drawn at the HST brightness only; an extra per-slot fade of ours (80% to 35%) is gone |
 | CLEAR (Esc) on the DCB | 409 §2.5 p. 2-12 | REAL | Ends an adjustment and restores the value from before it began; removes a submenu; replaces the aux DCB with the main DCB. Selecting the button again keeps the new value |
 | VOL, CURSOR HOME, CSR SPD, MAP UNCOR, UNCOR, BEACON MODE-2, RTQC, MCP, DWELL, TPA/ATPA | 409 Table 2-6 | GRAYED | No audio, cursor or sensor controls in a browser; no uncorrelated search targets, Mode-2 codes or test targets on the feed. TPA/ATPA work through the *B, *D+ and F 2 ATPA commands instead of the submenu |
-| PDB SPD, NO BCN (Aux DCB) | none | OURS | Owner-requested toggles, after the real buttons: PDB ground speed is a facility setting in CRC; NO BCN hides momentary untagged clutter |
+| PDB SPD, NO BCN (Aux DCB) | none | OURS | Owner-requested toggles, after the real buttons: PDB ground speed is a facility setting in CRC; NO BCN hides untagged targets with no beacon code, primary-only returns included, while lit (off by default, `nobcn=1` in the URL) |
+| Crosshair pointer everywhere on the page | none | OURS | Owner-requested (2026-12-22): it stays a crosshair over the DCB (grayed buttons and blank space too), SSA, preview area, lists and panels |
 | BRITE submenu | 409 4.10, Fig 4-13, Table 4-1 | REAL | Same 17 categories in the same order, plus DONE (the FMA-only AMZ/RWY/NTZ/REF are not built) |
-| MAPS submenu | 409 4.5.1, Fig 4-4 | APPROX | DONE, CLR ALL and map buttons 7-32 from the vNAS map group; the site-adaptable category lists (CURRENT, GEO MAPS...) are not in vNAS adaptation and are not drawn |
+| MAPS submenu | 409 4.5.1, Fig 4-4; CRC STARS docs Fig. 4 | CRC | DONE, CLR ALL, 32 map buttons (slots 7-38), GEO MAPS, CURRENT. AIRPORT and SYS PROC are not in vNAS adaptation. One strip after the MAPS button; the wheel scrolls it when the window is too narrow (G36) |
+| Video map lists: GEO MAPS, CURRENT, MULTI FUNC T X | 409 4.5.2-4.5.4, Fig 4-5; CRC STARS docs Fig. 21 | CRC | Reference only, as in the manual. The title of the CURRENT list and the starting place are ours (G36) |
+| Ctrl+F2 MAPS key, then map number and Enter | CRC STARS command reference | CRC | Opens the MAPS submenu and starts a MAP entry. DGScope's checklist of every map moved to Ctrl+Shift+F2 (ours) |
 | CHAR SIZE, SITE submenus | 409 Fig 2-8, 4.2 | REAL | SITE offers FUSED only (MULTI grayed); see CLAUDE.md on the empty site list |

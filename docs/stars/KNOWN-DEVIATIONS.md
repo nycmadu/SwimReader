@@ -320,12 +320,14 @@ shape.
   default Coast/Suspend size is adaptation; ours is 100. Lists are not pushed
   apart when moved over each other.
 
-### G24 — Restriction areas and workstation notes (F12 AR) follow TI 6191.409 (2026-12-20)
+### G24 — Restriction areas and workstation notes (Shift+F12 AR) follow TI 6191.409 (2026-12-20)
 - **Manual:** §6.6 (restriction areas: text, circles, closed and open polygons, move,
   delete, change / hide text, show / hide / stop blinking, the GEO RESTRICTIONS list) and
   §6.15 (workstation notes N1-N4). Appendix D Table D-1 puts these on F12 (preview "AR") and
-  Table D-2 puts SIGN ON on Insert, so **F12 is now AR and SIGN ON moved to Insert**
-  (DGScope had SIGN ON on F12).
+  Table D-2 puts SIGN ON on Insert.
+- **Key, owner's choice (2026-12-22): F12 is SIGN ON, as in DGScope, and AR is Shift+F12.**
+  From 2026-12-20 to 12-22 the scope followed the manual (F12 AR, Insert SIGN ON); the owner
+  asked for F12 back. Insert still signs on too.
 - **Ours, not the manual's:** areas and notes live in this browser (localStorage, per
   facility) instead of being shared with every TCW/TDW at the site; there are no adapted
   areas (IDs 101-200) and no altitude restriction areas; graphics use the Map B brightness
@@ -348,7 +350,8 @@ shape.
   (`F I H S`, `F I N C`, `F I N H`) answer ILL FNCT, since a mouse has no home position.
 - **Key layout:** the manual's PC key table (Appendix D) is the RPO keyboard, which differs
   from CRC's F-key layout on nearly every key (F1 IC, F2 RP, F3 SU, F5 HD, F6 DA, F9 VP,
-  F11 CA, Page Up MAP, Page Down RANGE...). F12 (AR) and Insert (SIGN ON) follow it, and so
+  F11 CA, Page Up MAP, Page Down RANGE...). Insert (SIGN ON) follows it, though F12 is also
+  SIGN ON and AR is Shift+F12 (owner's choice, G24), and so
   (2026-12-21) do the Table D-3 keys that do not clash with CRC: Shift+F1-F10 (CORE, SITE, WX,
   MODE, BRITE, LDR, CHAR SIZE, PREF, RNG RING), Page Up MAP, Page Down RANGE, Home CNTR, Delete
   CLEAR, Pause TGT GEN and Print Screen F13. MODE, PREF, TGT GEN and F13 answer ILL FNCT, since
@@ -362,7 +365,7 @@ G21-G25 were written against Rev 25 (2016). They were rechecked against **Rev 30
 Appendix D numbers they cite are the same in Rev 30, except the track data table (G22). Figure numbers moved by two or three
 (the FDB is Fig. 2-20, the SDB is the new Fig. 2-21, the PDB is Fig. 2-22, the LDB Fig. 2-23,
 the SSA Fig. 2-24, the LA/CA/MCI list Fig. 2-31), and code comments now cite Rev 30. Rev 30
-keeps the RPO key table in Appendix D with F12 = AR, so G25 stands. Neither PDF is in the
+keeps the RPO key table in Appendix D with F12 = AR (ours is Shift+F12, G24). Neither PDF is in the
 repo. Their text layer is scrambled; reading them takes OCR (`pdftoppm` + `tesseract`).
 
 ### G26 — ADS-B indicators follow Rev 30 (2026-12-20)
@@ -525,9 +528,24 @@ repo. Their text layer is scrambled; reading them takes OCR (`pdftoppm` + `tesse
   direction until it conflicts, then takes the first free direction and holds it 10 s; it also
   avoids every target symbol and history dot (the manual names position symbols only); the
   clearance grows as the range shrinks and shrinks as blocks fill the screen. Not built: leader
-  length positioning and the conflict/MCI exception (a hand-set direction never moves).
+  length positioning and the conflict/MCI exception (a hand-set direction never moves). On a
+  crowded screen two refinement sweeps re-place each movable block against all the others'
+  final places, weighting a covered target 6, a history dot 3 and another block 2 (2026-12-22).
 
-(Phase implementations will append G36+ as discovered.)
+### G36 — Video maps per position and area, and the MAPS submenu (2026-12-22)
+- **CRC / vNAS:** the DCB maps are "determined by the TCP that the display is configured for"; a
+  `mapGroup` has 38 slots: 6 on the Main DCB and 32 on the MAPS submenu, then GEO MAPS and
+  CURRENT (docs Fig. 4 draws 32, though its table says 30; 409 Table 2-6 says up to 32).
+- **Ours:** the scope can be opened on an area with no TCP signed on, which CRC cannot do. It then
+  uses the group of that area's positions, a starred position first. A TCP that no group lists
+  falls back to the area's group and then to the facility's first, where CRC would have no maps.
+- **Ours:** a submenu too long for the window runs off the end and scrolls with the wheel (a
+  wrapped second row was tried on 2026-12-22 and the owner rejected its look). It slides back over
+  the bar only when its button is at the very end. The CURRENT list's title ("CURRENT MAPS") and the lists'
+  starting place are guesses; a long list scrolls with the wheel. Whether CRC lets an always
+  visible map be switched off is not documented; here it cannot be.
+
+(Phase implementations will append G37+ as discovered.)
 
 ### G33 — SSA INTRAIL lines follow TI 6191.409 Rev 30 fields M2/M3 (2026-12-21)
 - **What was wrong:** the SSA printed "INTRAIL ON: " followed by every active
