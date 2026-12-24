@@ -160,7 +160,15 @@ let rdbFontSize = 0;               // FONT > RDB: 0 = follow the FDB font size
 let ldbFontSize = 0;               // FONT > LDB (TI 6110.100 4.17): 0 = follow the FDB font size
 let line4FontOff = 0;              // FONT > LINE 4: px relative to the FDB font (CRC shows "=")
 let toolbarFontPx = 10;            // FONT > TOOLBAR: toolbar button label size (App. A-2)
-function ldbLineH() { return (ldbFontSize || fontSize) * 1.25; }
+// Row pitch in px. The fitted ERAM face packs rows as the real console does, 1.46 times the capital
+// height (Data Comm training slide photo, owner 2026-12-23). The whole-pixel layout is for that face
+// alone (`fontFace === 'eram'`); the others, ERAM pixel above all, stay as they were (owner, same day).
+// Capital heights are the CUTS table in tools/fonts/fit_eram_font.py.
+const ERAM_CAP_H = { 7: 5, 8: 6, 9: 7, 10: 7, 11: 8, 12: 9, 13: 9, 14: 10, 15: 11, 16: 11, 17: 12, 18: 13, 20: 14, 24: 17 };
+function rowH(size) {
+    return fontFace === 'eram' ? Math.round((ERAM_CAP_H[size] || size * 0.71) * 1.46) : size * 1.25;
+}
+function ldbLineH() { return rowH(ldbFontSize || fontSize); }
 function dbLineH(dbEl) { return dbEl && dbEl.classList.contains('ldb') ? ldbLineH() : LINE_H; }
 function ldbInLimits(f) { return EramTb.inLimit(f.reportedAltitude, ldbLimLow, ldbLimHigh); }
 const eldbSet = new Set();         // GUFIs whose LDB is in Enhanced format (click the altitude field, 4.4)
@@ -2703,8 +2711,19 @@ function hoEventType(evt) {
 //   X=no Mode C, N=no target, B=block alt, /=VFR
 
 const LDR_LEN = 40; // leader line length
-let CHAR_W = fontSize * 0.625;  // approx char width in ERAM font
-let LINE_H = fontSize * 1.25;   // line-height
+// Character pitch in px. The fitted ERAMv300 advances whole pixels, 0.7 of the size rounded (the
+// CUTS table in tools/fonts/fit_eram_font.py); the other faces keep the approximate 0.625.
+function charW(size) { return fontFace === 'eram' ? Math.round(size * 0.7) : size * 0.625; }
+// Column 0 (R / VCI) is 1.5 characters, on a whole pixel so the text after it stays on one too.
+function col0Css(size) { return fontFace === 'eram' ? `${Math.ceil(charW(size) * 1.5)}px` : '1.5ch'; }
+// Portal fence and dwell border: top edge (under line 0 when there is one) and the fence's 3 rows.
+function fenceTop(line0) {
+    if (fontFace === 'eram') return line0 ? 'calc(1lh + 1px)' : '0px';
+    return line0 ? 'calc(1.25em + 3px)' : '2px';
+}
+function fenceHeight() { return fontFace === 'eram' ? '3lh' : '3.75em'; }
+let CHAR_W = Math.round(fontSize * 0.7);    // updateFontSize() keeps both current
+let LINE_H = 10;                            // line-height
 
 // Data block position offsets (numpad layout):
 //   Standard (789 top):  7=NW 8=N  9=NE / 4=W 5=def 6=E / 1=SW 2=S 3=SE
@@ -2729,7 +2748,8 @@ function getLeaderOffset(gufi, posOverride) {
     const level = ldrLenOverrides.get(gufi) ?? fdbLdrDefault;
     const len = level * LDR_LEN;
     if (len === 0) return { dx: 0, dy: 0 };
-    const D = len * 0.707; // diagonal distance
+    let D = len * 0.707; // diagonal distance
+    if (fontFace === 'eram') D = Math.round(D);   // whole px: the block's text hangs from it
     if (!pos || pos === 9) return { dx: D, dy: -D };             // NE (default)
     switch (pos) {
         case 1: return { dx: -D, dy: D };      // SW
@@ -2774,7 +2794,7 @@ function getDbAnchor(gufi, numLines, posOverride) {
             // TI 6110.100 4.14 note + Fig 4-28: a short call sign in the W or SW position
             // takes the leader to line one, ending at the end of the call sign.
             const sw = shortCallsignLine1(gufi);
-            if (sw != null) return { xShift: -1, yShift: -0.5 * LINE_H, line1W: sw };
+            if (sw != null) return { xShift: -1, yShift: fontFace === 'eram' ? -Math.round(0.5 * LINE_H) : -0.5 * LINE_H, line1W: sw };
             return pos === 1
                 ? { xShift: -1, yShift: -LINE_H }                 // SW: right edge, between 1-2
                 : { xShift: -1, yShift: -2 * LINE_H };            // W:  right edge, between 2-3
@@ -3015,14 +3035,16 @@ function applyDwell(el, gufi) {
         b.className = 'dwell-border';
         const w = dbEl.offsetWidth;
         const h = dbEl.offsetHeight;
-        const chOff = Math.round(CHAR_W * 2.2); // past column 0 + VCI, scales with font size
+        // Past column 0 + VCI, scales with font size. The fitted face needs column 0 exactly, or the
+        // right edge cuts the last character.
+        const chOff = fontFace === 'eram' ? parseInt(col0Css(fontSize), 10) : Math.round(CHAR_W * 2.2);
         // If Line 0 (point-out indicator) is present, exclude it from the dwell border
         const f0 = flights.get(gufi);
         const hasLine0 = f0 && getPointoutIndicator(f0);
         const heightAdj = hasLine0 ? Math.round(LINE_H) : 0;
         // Use fence positioning for top/left, but data block dimensions for width/height
-        const topStyle = hasLine0 ? 'calc(1.25em + 3px)' : '2px';
-        b.style.cssText = `position:absolute;top:${topStyle};left:calc(1.5ch + 1px);width:${w - chOff}px;height:${h - heightAdj}px;border:1px solid #FFFF44;pointer-events:none;box-sizing:border-box;z-index:10;opacity:1;`;
+        const topStyle = fenceTop(hasLine0);
+        b.style.cssText = `position:absolute;top:${topStyle};left:calc(var(--ac-col0,1.5ch) + 1px);width:${w - chOff}px;height:${h - heightAdj}px;border:1px solid #FFFF44;pointer-events:none;box-sizing:border-box;z-index:10;opacity:1;`;
         dbEl.appendChild(b);
     }
     // Brighten both FDB and LDB on hover
@@ -3305,10 +3327,10 @@ function formatFdbHtml(f, cls) {
     }
 
     // Column 0: inline spans — VCI hit area on lines 1-2, R on line 3
-    const col0Hit = '<span class="ac-vci-hit" style="display:inline-block;width:1.5ch;pointer-events:auto;cursor:inherit;">\u00a0</span>';
-    const col0Vci = `<span class="ac-vci-hit ac-vci on-freq" style="display:inline-block;width:1.5ch;text-align:center;pointer-events:auto;cursor:inherit;">${VCI_SVG}</span>`;
-    const col0R   = '<span class="ac-col0 ac-r" style="display:inline-block;width:1.5ch;text-align:center;">R</span>';
-    const col0Sp  = '<span style="display:inline-block;width:1.5ch;">\u00a0</span>';
+    const col0Hit = '<span class="ac-vci-hit" style="display:inline-block;width:var(--ac-col0,1.5ch);pointer-events:auto;cursor:inherit;">\u00a0</span>';
+    const col0Vci = `<span class="ac-vci-hit ac-vci on-freq" style="display:inline-block;width:var(--ac-col0,1.5ch);text-align:center;pointer-events:auto;cursor:inherit;">${VCI_SVG}</span>`;
+    const col0R   = '<span class="ac-col0 ac-r" style="display:inline-block;width:var(--ac-col0,1.5ch);text-align:center;">R</span>';
+    const col0Sp  = '<span style="display:inline-block;width:var(--ac-col0,1.5ch);">\u00a0</span>';
 
     // Line 0: Point-out P/A indicator (between 2nd and 3rd char position)
     const poInfo = getPointoutIndicator(f);
@@ -3330,9 +3352,8 @@ function formatFdbHtml(f, cls) {
             fenceColor = `#${hexVal}${hexVal}${hexVal}`;
         }
         // Use CSS ch/em units for sizing (matches actual font metrics) and SVG rendering for flicker-free strokes.
-        // top: 0 when no line 0; top: calc(1.25em + 1px) skips line 0 (1 line-height + ac-db top padding).
-        const topStyle = poInfo ? 'calc(1.25em + 3px)' : '2px';
-        html += `<svg class="ac-portal-fence" style="position:absolute;top:${topStyle};left:calc(1.5ch + 1px);width:3ch;height:3.75em;overflow:visible;pointer-events:none;z-index:1;" viewBox="0 0 100 100" preserveAspectRatio="none"><polyline points="100,0.5 0.5,0.5 0.5,100" fill="none" stroke="${fenceColor}" stroke-width="1" vector-effect="non-scaling-stroke" stroke-linejoin="miter"/></svg>`;
+        const topStyle = fenceTop(poInfo);
+        html += `<svg class="ac-portal-fence" style="position:absolute;top:${topStyle};left:calc(var(--ac-col0,1.5ch) + 1px);width:3ch;height:${fenceHeight()};overflow:visible;pointer-events:none;z-index:1;" viewBox="0 0 100 100" preserveAspectRatio="none"><polyline points="100,0.5 0.5,0.5 0.5,100" fill="none" stroke="${fenceColor}" stroke-width="1" vector-effect="non-scaling-stroke" stroke-linejoin="miter"/></svg>`;
     }
     return html;
 }
@@ -5146,7 +5167,7 @@ function applyFontFace() {
     root.classList.toggle('eram-face-mono', fontFace === 'mono');
     const sel = document.getElementById('sel-fontface');
     if (sel) sel.value = fontFace;
-    try { invalidateAllMarkers(); drawOverlay(); } catch { /* scope not built yet: first render picks the face up */ }
+    try { updateFontSize(); invalidateAllMarkers(); drawOverlay(); } catch { /* scope not built yet: first render picks the face up */ }
 }
 document.getElementById('sel-fontface').addEventListener('change', function () {
     fontFace = FONT_FACES.includes(this.value) ? this.value : 'eram';
@@ -5322,105 +5343,9 @@ function updateToolbarBorderColor() {
     }
 }
 
+// The crosshair itself is shared with the EDST (shared/eram-cursor.js).
 function updateCursorBrightness() {
-    initEdgeCursor();
-    try {
-        // Cursor brightness: 0-1, where 1=white, 0=black
-        const cursorFactor = tbState.bright.cursor / 100;
-
-        // Interpolate cursor stroke color from white (at 100) to black (at 0)
-        const cursorColor = interpolateColor('#FFFFFF', cursorFactor);
-        drawEdgeCursor(cursorColor);
-
-        // Create dynamic CSS with updated cursor SVG
-        let styleEl = document.getElementById('dynamic-cursor-brightness');
-        if (!styleEl) {
-            styleEl = document.createElement('style');
-            styleEl.id = 'dynamic-cursor-brightness';
-            document.head.appendChild(styleEl);
-        }
-
-        // Generate new SVG cursor with interpolated color
-        // CURSOR SIZE 1-5 (TI 6110.100 5.4): 16 px at 1, 4 px more per step, to 32 px at 5.
-        const px = 16 + 4 * (Math.max(1, Math.min(5, tbState.cursorSize || 1)) - 1);
-        const cursorSvg = `url("${eramCursorUri(cursorColor, px)}") ${px / 2} ${px / 2}, default`;
-
-        styleEl.textContent = `
-            :root { --eram-cursor: ${cursorSvg}; }
-        `;
-    } catch (e) {
-        // tbState not yet initialized
-    }
-}
-
-// Chrome replaces a custom cursor image with its fallback whenever the image would
-// extend past the viewport edge, i.e. within half the cursor size (8px) of an edge.
-// Inside that band only, the native cursor is hidden (html.eram-cursor-edge sets
-// --eram-cursor to none) and the same cursor is drawn as a DOM element, which is
-// clipped by the viewport and slides off the edge. Everywhere else the native image
-// cursor is used, so normal movement has no drawn-cursor lag.
-const CURSOR_EDGE_PX = 9;
-
-function eramCursorUri(color, px) {
-    const c = encodeURIComponent(color);
-    px = px || 16;
-    return `data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='${px}' height='${px}' viewBox='0 0 16 16'%3E%3Cline x1='8' y1='1' x2='8' y2='4' stroke='${c}' stroke-width='4.5'/%3E%3Cline x1='8' y1='12' x2='8' y2='15' stroke='${c}' stroke-width='4.5'/%3E%3Cline x1='1' y1='8' x2='4' y2='8' stroke='${c}' stroke-width='4.5'/%3E%3Cline x1='12' y1='8' x2='15' y2='8' stroke='${c}' stroke-width='4.5'/%3E%3Crect x='4' y='4' width='8' height='8' fill='none' stroke='${c}' stroke-width='1.3'/%3E%3C/svg%3E`;
-}
-
-// The native cursor is rasterized at 16x16 and then scaled for the display's DPI, which
-// softens the thin box to gray. Drawing the same SVG into a 16x16 canvas and letting the
-// browser upscale that bitmap reproduces the same look; an inline SVG would render crisp.
-function drawEdgeCursor(color) {
-    const canvas = initEdgeCursor();
-    const img = new Image();
-    img.onload = () => {
-        const ctx = canvas.getContext('2d');
-        ctx.clearRect(0, 0, 16, 16);
-        ctx.drawImage(img, 0, 0, 16, 16);
-    };
-    img.src = eramCursorUri(color);
-}
-
-let edgeCursorEl = null;
-function initEdgeCursor() {
-    if (edgeCursorEl) return edgeCursorEl;
-    const style = document.createElement('style');
-    style.textContent = ':root.eram-cursor-edge { --eram-cursor: none; }';
-    document.head.appendChild(style);
-    edgeCursorEl = document.createElement('canvas');
-    edgeCursorEl.width = 16;
-    edgeCursorEl.height = 16;
-    edgeCursorEl.style.cssText = 'position:fixed;left:0;top:0;width:16px;height:16px;pointer-events:none;z-index:2147483647;display:none;';
-    document.body.appendChild(edgeCursorEl);
-    drawEdgeCursor('#FFFFFF');
-
-    const root = document.documentElement;
-    let inEdge = false, lastTarget = null, lastShow = false;
-    const hide = () => {
-        edgeCursorEl.style.display = 'none';
-        if (inEdge) { inEdge = false; root.classList.remove('eram-cursor-edge'); }
-    };
-    document.addEventListener('pointermove', (e) => {
-        if (e.pointerType !== 'mouse') { hide(); return; }
-        const x = e.clientX, y = e.clientY;
-        const edge = x < CURSOR_EDGE_PX || y < CURSOR_EDGE_PX ||
-                     x > root.clientWidth - CURSOR_EDGE_PX || y > root.clientHeight - CURSOR_EDGE_PX;
-        if (!edge) { hide(); return; }
-        if (!inEdge) { inEdge = true; root.classList.add('eram-cursor-edge'); lastTarget = null; }
-        if (e.target !== lastTarget) {
-            lastTarget = e.target;
-            // Only draw where the ERAM cursor applies (computed cursor is now `none`)
-            lastShow = e.target instanceof Element && getComputedStyle(e.target).cursor === 'none';
-        }
-        // The OS stops the pointer at the last pixel, so it can never travel off-screen;
-        // once pinned against the right edge, hide it as if it had moved off.
-        const offRight = x >= root.clientWidth - 1;
-        edgeCursorEl.style.display = lastShow && !offRight ? 'block' : 'none';
-        edgeCursorEl.style.transform = `translate(${x - 8}px, ${y - 8}px)`;
-    }, { passive: true, capture: true });
-    root.addEventListener('pointerleave', hide);
-    window.addEventListener('blur', hide);
-    return edgeCursorEl;
+    try { EramCursor.set(tbState.bright.cursor, tbState.cursorSize); } catch { /* tbState not yet initialized */ }
 }
 
 function interpolateColor(hexColor, factor) {
@@ -5874,8 +5799,8 @@ function updateUnpHistBrightness() {
 }
 
 function updateFontSize() {
-    CHAR_W = fontSize * 0.625;
-    LINE_H = fontSize * 1.25;
+    CHAR_W = charW(fontSize);
+    LINE_H = rowH(fontSize);
     // Update data block and symbol CSS dynamically
     let styleEl = document.getElementById('dynamic-fontsize');
     if (!styleEl) {
@@ -5887,9 +5812,11 @@ function updateFontSize() {
         .ac-db {
             font-size: ${fontSize}px !important;
             line-height: ${LINE_H}px !important;
+            --ac-col0: ${col0Css(fontSize)};
         }
+        ${fontFace === 'eram' ? `.ac-rdb { line-height: ${rowH(rdbFontSize || 10)}px; }` : ''}
         ${rdbFontSize ? `.ac-rdb { font-size: ${rdbFontSize}px !important; }` : ''}
-        ${ldbFontSize ? `.ac-db.ldb { font-size: ${ldbFontSize}px !important; line-height: ${ldbLineH()}px !important; }` : ''}
+        ${ldbFontSize ? `.ac-db.ldb { font-size: ${ldbFontSize}px !important; line-height: ${ldbLineH()}px !important; --ac-col0: ${col0Css(ldbFontSize)}; }` : ''}
         ${line4FontOff ? `.ac-db .ac-line4 { font-size: ${Math.max(6, fontSize + line4FontOff)}px; }` : ''}
         .tb-btn .tb-label { font-size: ${toolbarFontPx}px; line-height: ${toolbarFontPx + 1}px; }
         .tb-btn .tb-value { font-size: ${toolbarFontPx - 1}px; line-height: ${toolbarFontPx}px; }

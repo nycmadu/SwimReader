@@ -19,7 +19,8 @@ desktop (`/tfm/ws`). What `/` is now, and the rules the user set:
   Reference. `'|'` in an icon list starts a new column. The TDLS clearance delivery simulator has its
   own icon after FDIO (user 12-22); icon labels drop a menu item's trailing `...`. Every app on the desktop and in
   Other Tools has its own drawing (`svg:` in `desktop.js`, `desktop/icons/*.svg`, user 12-22), made to
-  look like the app; the TMU workstation's tools still share the generic `wsicon` and `doc` ones.
+  look like the app. The TMU Workstation folder's tools do too (user 12-23): `tmu-{key}.svg`, picked up from
+  the tool's key by `TMU()`, so a new tool there needs a file. Programs are a screen, reports a sheet of paper.
 - The desktop's top panel carries the title in the middle, "SwimReader" with the subtitle "System Wide Information
   Management", and "NOT FOR OPERATIONAL USE" in red caps beside the clock (user, 12-22; it was centered before).
   Narrow windows drop the subtitle, then the title, never the warning. The login screen keeps the warning centered.
@@ -52,6 +53,15 @@ desktop (`/tfm/ws`). What `/` is now, and the rules the user set:
   browsers don't reliably send. One tap opens an icon; a mouse still double-clicks. Window drags also
   end on `pointercancel`, or the drag shield stays up and blocks every tap. New controls here must not
   depend on hover or double-click alone.
+- **Scrollbars follow the theme** (user, 12-23): `shared/common.css` paints them dark for the old style, and
+  `shared/gtk-theme.css` recolors them on every themed page, on `html` too, which carries the page's own
+  scrollbar. The always-light pages (FSM, RT-FSA, Preferred Route Check, advisories, POET, Diversion
+  Recovery) set light ones in their own CSS.
+- **The ERAM and STARS selectors fit a phone** (user, 12-23): both had no viewport tag, so a phone drew them
+  at desktop width with tiny text. At 760 px and under the center list is a slim column and the buttons
+  are finger-sized; a narrow desktop window gets the same. The ERAM button bar is a row, not an overlay.
+- The tab icon of `/` and `/cards` is a radar scope, `icons/favicon.svg` (user, 12-23), in the colors of the
+  installed app's icon but with heavier lines, to read at 16 px.
 - **Dark theme** (user, 12-21): System > Dark Theme, kept per browser in localStorage
   `swim.gtkDark`. `shared/gtk.js` sets `html.gtk-dark`; the palette lives in
   `shared/gtk-theme.css` (light and dark variables). Every GTK rule (`shared/gtk.css`, each
