@@ -212,6 +212,45 @@ static class TfmsRoutes
                 kinds = ctx.Tfms.Inventory.Snapshot(samples == true && LaddService.OperatorView(http)),
             }, ctx.JsonOpts));
 
+        // RAPT departure route timelines (TSD RAPT window): blockage per route for the next 30 minutes.
+        app.MapGet("/api/tfms/rapt", () => Results.Json(new
+        {
+            ts = DateTime.UtcNow, routes = ctx.Tfms.Products.Rapt(DateTime.UtcNow),
+        }, ctx.JsonOpts));
+
+        // Airports that reported deicing in the last 24 hours. `status` is TFMS's own number.
+        app.MapGet("/api/tfms/deicing", () => Results.Json(new
+        {
+            ts = DateTime.UtcNow, airports = ctx.Tfms.Products.AllDeicing(DateTime.UtcNow),
+        }, ctx.JsonOpts));
+
+        // Reroute amendments TFMS sent to ERAM and what became of each. LADD flights are left out
+        // without the operator sign-in, since a route beside a masked callsign still identifies it.
+        app.MapGet("/api/tfms/reroute-amendments", (HttpContext http) =>
+        {
+            var reveal = LaddService.Reveal(http);
+            return Results.Json(new
+            {
+                ts = DateTime.UtcNow,
+                amendments = ctx.Tfms.Products.Amendments(DateTime.UtcNow).Where(a => reveal || !LaddService.IsBlocked(a.Acid, null)),
+            }, ctx.JsonOpts);
+        });
+
+        // Flights with a reroute amendment TFMS has sent ERAM and ERAM has not settled, by our GUFI:
+        // the ERAM scope's TFM REROUTE indicator.
+        app.MapGet("/api/tfms/eram-reroutes", (HttpContext http) =>
+        {
+            var reveal = LaddService.Reveal(http);
+            var now = DateTime.UtcNow;
+            var acids = ctx.Tfms.Products.Amendments(now).Where(a => a.Pending && (reveal || !LaddService.IsBlocked(a.Acid, null)))
+                .Select(a => a.Acid).ToHashSet(StringComparer.OrdinalIgnoreCase);
+            var gufis = acids.Count == 0 ? new List<string>() : ctx.Flights.Values
+                .Where(f => f.Callsign is { } cs && acids.Contains(cs)
+                    && ctx.Tfms.Products.AmendmentFor(f.Gufi, cs, f.Origin, now) is { Pending: true })
+                .Select(f => f.Gufi).ToList();
+            return Results.Json(new { ts = now, gufis }, ctx.JsonOpts);
+        });
+
         // Demand vs capacity for one airport (the FSM-style bar chart at /tfm/demand).
         // Demand is TFMS ETA/ETD in quarter-hour bins split by firmness; capacity comes from
         // whichever source has a real rate, and all three are returned so the page can show

@@ -226,15 +226,12 @@ var eramRecorder = new SwimServer.ReplayRecorder(Path.Combine(replayDir, "eram")
 var replayServer = new SwimServer.ReplayServer(replayDir, jsonOpts);
 var sectorTracker = new SwimServer.SectorTracker();
 var airspaceBridge = new SwimServer.AirspaceBridge();
-var nexradStations = new SwimServer.NexradStations();
-// Lazy: first /api/stars/nexrad/* request triggers a fetch. Refresh once a
-// day in the background so the table stays current with NOAA without
-// stalling startup if the upstream is briefly unreachable.
-var nexradRefreshTimer = new Timer(async _ =>
-{
-    try { await nexradStations.RefreshAsync(); }
-    catch (Exception ex) { Console.Error.WriteLine($"[NEXRAD] periodic refresh failed: {ex.Message}"); }
-}, null, TimeSpan.FromMinutes(1), TimeSpan.FromHours(24));
+var nexradStations = new SwimServer.NexradStations(
+    Path.Combine(Directory.GetCurrentDirectory(), "nexrad-cache", "nexrad-stations.txt"));
+// Asks NOAA only when the table is a day old or missing, so a failed fetch is tried again in ten
+// minutes rather than the next day.
+var nexradRefreshTimer = new Timer(_ => { _ = nexradStations.EnsureAsync(); },
+    null, TimeSpan.FromMinutes(1), TimeSpan.FromMinutes(10));
 
 // Flight history directory (declared early so route lambdas can capture it)
 var historyDir = Path.Combine(Directory.GetCurrentDirectory(), "flight-history");
@@ -507,6 +504,10 @@ builder.Services.AddResponseCompression(o =>
 builder.Services.Configure<BrotliCompressionProviderOptions>(o => o.Level = CompressionLevel.Fastest);
 builder.Services.Configure<GzipCompressionProviderOptions>(o => o.Level = CompressionLevel.Fastest);
 builder.Services.AddApiDocs();
+// Open pages hold a WebSocket each, and the host waits for every one of them: 30 s by default, past
+// systemd's TimeoutStopSec=10, so any restart with one page open ended in a SIGKILL. The saves run
+// before this wait (GracefulShutdown, 5 s), and pages reconnect by themselves, so cut it short.
+builder.Services.Configure<HostOptions>(o => o.ShutdownTimeout = TimeSpan.FromSeconds(2));
 var app = builder.Build();
 app.UseResponseCompression();
 
@@ -638,6 +639,7 @@ app.UseStaticFiles(new StaticFileOptions
     }
 });
 app.UseWebSockets();
+MemoryLog.Track(app);   // after UseWebSockets, which is what recognizes one
 // API reference at /api-docs (after the access gates above, so it is gated like everything else).
 app.UseApiDocs();
 
@@ -1003,12 +1005,14 @@ FlightCacheService.Load(flights, cacheDir, cacheJsonOpts,
 sectorTracker.Load(cacheDir);
 airspaceBridge.SetCacheDir(cacheDir);
 airspaceBridge.Load(cacheDir);
+airspaceBridge.Saa.Load(cacheDir, DateTime.UtcNow);
 tbfm.SetCacheDir(cacheDir);
 tbfm.LoadAdaptation(cacheDir);   // TBFM publishes adaptation rarely; keep what we've seen
 flowRecorder.LoadPending(cacheDir);   // metered flights still in the air when we stopped
 tfms.Advisories.Load(cacheDir, DateTime.UtcNow);   // TMI advisories: a program is advised once and lasts hours
 ctlRecorder.LoadPending(cacheDir);    // controlled flights not yet departed when we stopped
 postOps.LoadPending(cacheDir);        // legs still open when we stopped
+tfms.Products.Load(cacheDir, DateTime.UtcNow);   // deicing and reroute amendments are sent once each
 tfms.LoadParked(cacheDir);            // planned flights TFMS may not mention again before they go
 demandHistory.LoadPending(cacheDir);  // forecasts for hours that have not happened yet
 
@@ -1417,6 +1421,8 @@ var purgeTimer = new Timer(_ =>
 // Broadcast stats every 5 seconds (clients need it); log to the journal only every ~30s to
 // cut continuous journald disk writes on the SD card.
 var statsLogTick = 0;
+var memoryTimer = new Timer(_ => MemoryLog.Tick(), null, MemoryLog.SampleEvery, MemoryLog.SampleEvery);
+
 var statsTimer = new Timer(_ =>
 {
     var fc = flights.Count;
@@ -1582,6 +1588,8 @@ var tfmsPurgeTimer = new Timer(_ =>
     catch (Exception ex) { Console.Error.WriteLine("[FCA] history: " + ex.Message); }
     tfms.PurgeStale(); tfms.PurgeFlow();
     tfms.Advisories.Purge(DateTime.UtcNow); tfms.Advisories.SaveIfDirty(cacheDir);
+    airspaceBridge.Saa.Purge(DateTime.UtcNow); airspaceBridge.Saa.SaveIfDirty(cacheDir);
+    tfms.Products.Purge(DateTime.UtcNow); tfms.Products.SaveIfDirty(cacheDir);
 }, null, TimeSpan.FromSeconds(60), TimeSpan.FromSeconds(60));
 var tfdmFlushTimer = new Timer(_ => tfdm.FlushDirty(), null, TimeSpan.FromSeconds(2), TimeSpan.FromSeconds(2));
 var tfdmPurgeTimer = new Timer(_ => tfdm.PurgeStale(), null, TimeSpan.FromSeconds(60), TimeSpan.FromSeconds(60));
@@ -1766,7 +1774,7 @@ var taisSnapshotTimer = new Timer(_ =>
 // so timers silently stop firing. Registering a shutdown callback keeps them reachable.
 // Every timer above must be listed: six were not, and arrival holding, the TFDM purge and the TBFM
 // purge never ran on the Pi. LiveFeedFindingsTests fails if one is left out.
-var allTimers = new[] { radarRefTimer, cacheTimer, purgeTimer, statsTimer, healthTimer, nasrTimer, batchTimer, flightGroupTimer, asdexBatchTimer, asdexPurgeTimer, stddsAuxPurgeTimer, tdlsFlushTimer, tdlsPurgeTimer, taisFlushTimer, taisPurgeTimer, tfmsFlushTimer, tfmsPurgeTimer, itwsHistoryTimer, flowTimer, ctlTimer, postOpsTimer, budgetTimer, csIndexTimer, eramSnapshotTimer, asdexSnapshotTimer, taisSnapshotTimer, sectorTrackerTimer, nexradRefreshTimer, aircraftSaveTimer, arrivalWatchTimer, tfdmFlushTimer, tfdmPurgeTimer, tfdmQueueSampleTimer, tbfmPurgeTimer, pinCleanupTimer, demandTimer /*, poFlushTimer, investigationFlushTimer */ };
+var allTimers = new[] { radarRefTimer, cacheTimer, purgeTimer, statsTimer, memoryTimer, healthTimer, nasrTimer, batchTimer, flightGroupTimer, asdexBatchTimer, asdexPurgeTimer, stddsAuxPurgeTimer, tdlsFlushTimer, tdlsPurgeTimer, taisFlushTimer, taisPurgeTimer, tfmsFlushTimer, tfmsPurgeTimer, itwsHistoryTimer, flowTimer, ctlTimer, postOpsTimer, budgetTimer, csIndexTimer, eramSnapshotTimer, asdexSnapshotTimer, taisSnapshotTimer, sectorTrackerTimer, nexradRefreshTimer, aircraftSaveTimer, arrivalWatchTimer, tfdmFlushTimer, tfdmPurgeTimer, tfdmQueueSampleTimer, tbfmPurgeTimer, pinCleanupTimer, demandTimer /*, poFlushTimer, investigationFlushTimer */ };
 // Re-encode finished replay hours gzip → zstd (~10x smaller) so the replay budget reaches much further back.
 ReplayCompactor.Start(replayDir, app.Lifetime.ApplicationStopping);
 // Bundled STARS feed (stars/SwimReader.Server.exe in the desktop package). No-op elsewhere.
@@ -1775,11 +1783,17 @@ StarsProcess.Start(app.Lifetime);
 // far the most expensive (BackfillFromEvents re-parses stored XML for every flight) and the least
 // valuable, since the live feed refills it within seconds of restart. The per-step timings go to
 // the log so the next slow shutdown names its own culprit instead of needing a bisect.
+var stopping = System.Diagnostics.Stopwatch.StartNew();
+// Says how long the host itself took, so a stop that still ends in a SIGKILL can be placed: before
+// this line it was a save or an open page, after it the process was only trying to exit.
+app.Lifetime.ApplicationStopped.Register(() =>
+    Console.WriteLine($"[Shutdown] host stopped {stopping.ElapsedMilliseconds}ms after the stop began"));
 app.Lifetime.ApplicationStopping.Register(() => GracefulShutdown.Run(
-    // 7s total, comfortably inside systemd's TimeoutStopSec=10 so we are never SIGKILLed
-    // half-way through. Irreplaceable state first; replay tails and the flight cache last,
+    // 5s, plus up to 2s for open pages (HostOptions.ShutdownTimeout), against systemd's
+    // TimeoutStopSec=10. Irreplaceable state first; replay tails and the flight cache last,
     // since both survive being cut short.
     TimeSpan.FromSeconds(5),
+    TimeSpan.FromMilliseconds(400),
     ("stop timers", () => { foreach (var t in allTimers) t.Dispose(); nasFusionTimer?.Dispose(); }
 ),
     ("itws history", () => itws.SaveHistory()),                                   //   65ms
@@ -1791,6 +1805,8 @@ app.Lifetime.ApplicationStopping.Register(() => GracefulShutdown.Run(
     ("tbfm adaptation", () => tbfm.SaveAdaptationIfDirty()),
     ("flow outcomes", () => SaveFlowPending()),   // a few hundred KB
     ("tmi advisories", () => tfms.Advisories.SaveIfDirty(cacheDir)),   // small; no-op when clean
+    ("saa status", () => airspaceBridge.Saa.SaveIfDirty(cacheDir)),   // small; no-op when clean
+    ("tfms products", () => tfms.Products.SaveIfDirty(cacheDir)),   // small; no-op when clean
     ("ctl outcomes", () => ctlRecorder.SavePending(cacheDir)),   // tens of KB
     ("post-ops legs", () => postOps.SavePending(cacheDir)),   // a few MB at most
     ("demand history", () => demandHistory.SavePending(cacheDir)),   // about 1 MB
@@ -1803,6 +1819,8 @@ app.Lifetime.ApplicationStopping.Register(() => GracefulShutdown.Run(
     // timestamps for tails the live feed will show again; paying for it costs ~1000 queued
     // messages that expire at the broker and never come back.
     ("aircraft db", () => aircraftDb.Save())));
+// Registered after the saves so that it runs before them: these callbacks run last-in, first-out.
+app.Lifetime.ApplicationStopping.Register(stopping.Restart);
 
 // Replay endpoints (WebSocket + REST)
 replayServer.MapEndpoints(app);

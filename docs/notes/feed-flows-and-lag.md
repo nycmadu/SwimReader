@@ -241,6 +241,18 @@ worth at most two minutes of last-seen timestamps against ~1000 expiring message
 skips `BackfillFromEvents` on this path (re-parsing stored XML per flight dominated it) and its
 periodic save moved 15 min -> **5 min**, since the periodic save is what the cache actually is.
 
+**One slow write used to cost every save after it.** A step's deadline was all that was left of the
+budget. At the 17:54 ET stop on 2026-12-24 ITWS history, normally ~100 ms, took the whole 5 s and 13
+saves never started. In the 10 stops logged since Dec 22 the flight cache was skipped every time and
+ITWS history overran in 6. A step is now waited for 400 ms, then left running while the next starts,
+and the slow ones share what is left at the end.
+
+**Cutting the host's wait to 2 s was not enough to stop the SIGKILLs.** At that same stop the saves
+ended 5 s in, the 10 s limit passed, and the process took 9 s more to go away *after* the SIGKILL.
+A killed process that lingers is stuck in the kernel, and the SD card is the likely reason (its writes
+were measured at ~1.9 s each, see `deployment-pi.md`), not confirmed. `[Shutdown] host stopped` in
+the log now separates the two: a kill after that line loses nothing the saves had finished.
+
 **Result: the queue is unbound ~18 s per restart, down from 29-42 s.** Still worth batching `.cs`
 deploys — the auto-deploy timer restarts on every backend push.
 
@@ -448,3 +460,112 @@ the ~300-700 MB that preceded each reboot.
 - **One evening window is not a verdict.** Every reboot was in daytime traffic and none overnight,
   when SFDPS volume halves — so 45 minutes at 02:00Z proves very little. A 13-hour watch at
   2-minute intervals runs to `swim-watch/long-*.log` to cover the next peak.
+
+## Six out-of-memory kills in three days: two services share the 8 GB (2026-12-24)
+
+From the kernel log, which reached back to Dec 22 12:38 ET. Resident memory at each kill:
+
+| ET | Run lasted | SwimServer | swimreader-stdds | Together |
+|---|---|---|---|---|
+| Dec 22 13:34 | unknown | 5,994 MB | 1,154 MB | 7,148 MB |
+| Dec 23 10:35 | 13 h 13 min | 5,416 MB | 1,842 MB | 7,258 MB |
+| Dec 23 12:57 | 2 h 22 min | 5,252 MB | 1,966 MB | 7,218 MB |
+| Dec 23 17:55 | 4 h 57 min | 5,054 MB | 2,124 MB | 7,178 MB |
+| Dec 24 10:34 | 15 h 31 min | 5,017 MB | 2,213 MB | 7,230 MB |
+| Dec 24 12:45 | 1 h 10 min | 4,934 MB | 2,165 MB | 7,099 MB |
+
+**The sum is what matters.** The kernel kills SwimServer because it is the larger, but it was killed
+at a smaller size each time as swimreader-stdds (never restarted in that span) took more. All the
+sections above looked at SwimServer alone; stdds had no memory figures at all.
+
+Over 30 minutes SwimServer moved between 3.7 and 4.2 GB with no climb (heap about 3.1 GB, 9 MB
+fragmented, so held data), and stdds between 2.1 and 2.8 GB. Stored flight messages were roughly
+400 MB of it, from 20 sampled flights. **The rest was not identified** at the time; see below.
+
+Changed: stored messages are compressed (`TextPacker`; about 15 us per message on a cloud machine,
+ten times smaller on made-up messages); stdds drops handoff and association state with
+its track (both grew for the life of the process, though their size was not measured); and an
+overlapping flight cache save is skipped rather than holding a second copy of every flight.
+
+**To see what holds memory, use `GET /api/debug/stores` (SwimServer) and `GET /memory` (stdds,
+:5000).** `StoreSizes` walks a sample of each store by reflection, so the numbers are estimates, and
+`accountedMB` against `gcHeapMB` says how much it could not see. Do not take a gcdump of the live
+process: at these sizes the Pi has no room for it.
+
+## Any restart with a page open ended in a SIGKILL (2026-12-24)
+
+8 of 11 deploy stops since Dec 22 passed `TimeoutStopSec=10`; the three clean ones followed runs of
+about 3 minutes or less. `GracefulShutdown` finishes in its own 5 s, but the host then waits for
+every open WebSocket, by default for 30 s. Measured locally: 1.0 s to stop with no page open, 31.0 s
+with one, 3.0 s with one after `HostOptions.ShutdownTimeout` was cut to 2 s. The saves run before
+that wait, but they have their own 5 s budget, and on the Pi it is not always enough: at the
+17:04 ET stop the flight cache, replay recorders and aircraft database were all skipped because it
+ran out. A clean stop does not by itself mean everything was saved.
+
+## What holds the memory, 27 minutes after a restart (2026-12-24, 17:40 ET)
+
+SwimServer at 4,262 MB resident, but only about 2,150 MB of that was live heap: 1,624 MB was free
+space inside the heap, and the reading at 16:10 (9 MB free) shows how much that swings.
+`/api/debug/stores` named 1,635 MB. The largest was the airline research index at 655 MB (99,102
+tails), then flights at 164 MB and `FlightHistoryIndex` at 129 MB. Stored messages were 39 MB.
+`sqIndex` and `csIndex` read high (145 and 21 MB) because they point at the same flights and only a
+sample of those is recognized as already counted.
+
+The index kept every logged row twice: packed (32 bytes) and as merged entries (64 bytes), with the
+packed list grown by doubling. It now keeps both packed, in exact-length arrays, and one array when
+nothing merged.
+
+swimreader-stdds was 303 MB (2.8 GB before the restart), so whatever grows there takes days to show.
+
+After the index change (18:24 ET): 399 MB for 5,739,300 flights, from 655 MB. The saving did not show
+in resident memory, which was 4,713 MB with 1,302 MB free inside the heap and about 1.5 GB of the
+heap unnamed, 13 minutes after indexing ended. One reading cannot say how much of that was garbage.
+
+**Do not merge two backend PRs a few minutes apart.** PRs 343 and 344 landed back to back, the second
+download ran while the first build was starting, and the site was down for about 9 minutes.
+
+## A day later: no kills, but a 6.8 GB peak nobody saw (2026-12-25)
+
+At 16:01 ET, 21 h into the run, SwimServer was at 4,987 MB with a high-water mark of **6,823 MB**, no
+time attached. swimreader-stdds was flat at 292 MB after 23 h. There had been no out-of-memory kill
+since the updates.
+
+`MemoryLog` is there to catch the next peak: `journalctl -u sfdps-eram | grep '\[Mem\]'`, or
+`GET /api/debug/memory-log` for the current run. It samples every 15 s, writes one line every ten
+minutes, and writes a line at once for each new high (200 MB over the last) naming the routes being
+served. Expect a run of highs while a start loads its indexes.
+
+## The peaks read from the memory log, and compressed saves (2026-12-26)
+
+26 h run, 18:00 ET: resident 6,074 MB, high-water 6,679 MB at about 12:46, 1.1 GB available. Above
+6 GB resident the heap was about 2.2 GB live and 3.1 GB free, so most of a peak is memory .NET has
+not returned. The largest evening jumps came just after the top of the hour, when 187 replay files
+roll over. That is timing only; records queuing while the SD card stalls is a guess.
+
+Flight saves took 8 to 10 minutes at midday (longest 713 s) and 48 were skipped because the last one
+was still running. PR 348 writes `flights.json` and `aircraft.jsonl` as `.gz`. Save times below are
+estimated from the 5-minute timer; the log does not record them.
+
+| | before (17:46 to 18:10 ET) | first hour after |
+|---|---|---|
+| flight save | 72 MB, 3.5 to 5.5 min | 15 MB, 6 to 41 s, one of 91 s |
+| skipped saves | 9 in 2 h | 0 in 1 h |
+| card busy | 63% and 97% (20 s samples) | 84% and 69% (60 s samples) |
+
+The samples do not show a clear drop in how busy the card is. SwimServer writes nearly all of it, 64
+to 91 MB a minute. The largest steady part found was replay recording; `notams.json` (9.4 MB) and
+`sectors.json` (5.5 MB) were touched in both samples and are the next to look at. The list did not add
+up to the total.
+
+The 18:25 ET stop, still the old build, ran out of its 5 s with eight saves abandoned, the flight cache
+among them, and ended in a SIGKILL. No stop of the compressed build has been measured. That kill left
+`flights.json.tmp` and `aircraft.jsonl.tmp` behind (about 8 MB), which the new build never touches.
+
+The hour after that deploy also had 156 `[NEXRAD] station load failed` 10 s timeouts, against 1 in the
+two hours before. `NexradStations` kept NOAA's station table in memory only, so a restart lost it, and
+until one fetch succeeded every request for the station list or the nearest radar tried again and
+waited up to 10 s. Now the last good copy is saved in `nexrad-cache/` and used at the next start, NOAA
+is asked again once the copy is a day old, and a failed try repeats every ten minutes (every minute at
+most while a scope is asking). NOAA's file (www.ncei.noaa.gov) was unreachable from both the Pi and the
+PC that evening, so the National Weather Service's list (api.weather.gov/radar/stations, no key) now
+stands in when it does not answer. It answered the Pi in 0.4 s with 159 WSR-88D and 45 TDWR sites.

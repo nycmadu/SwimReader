@@ -68,6 +68,7 @@ const DEFAULTS = {
     rr: { on: false, labels: true, fixes: true, colorFlights: true, hidden: [], colors: {} },
     alerts: { on: false, map: 18, bin: -1, artccs: [], fill: true, apts: true },
     aptStatus: false,
+    schedSua: { on: false, hidden: [], type: '', artcc: '', lo: 0, hi: 600, ahead: 0, sched: '' },
     times: { on: false, x: null, y: null },   // Display > Show/Hide Times
 };
 function loadSettings() {
@@ -921,6 +922,7 @@ function draw() {
     }
     if (S.ov.oceanic && layers.oceanic) { strokeLayer(layers.oceanic.path, C.sector, 1); if (S.lbl.oceanic) labels(layers.oceanic.labels, C.mapLabel, 0); }
     drawSua();
+    drawSchedSua();
     if (S.wx.on) drawWx();
     drawTcf();
     if (S.ov.artcc) { strokeLayer(layers.artcc, C.artcc, 1.5); if (S.lbl.artcc) labels(layers.artccLbl, C.artcc, 0); }
@@ -1067,6 +1069,48 @@ function drawSua() {
             const p = toScreen(a.c[0], a.c[1]);
             if (onScreen(p, 0) && (st === 'browse' || k > 2500)) label(a.name, p[0], p[1], C.sua, S.fonts.label, 'center');
         }
+    }
+}
+// Show Scheduled SUA (RM 5-57 to 5-72). The status is ERAM's own, from SFDPS: which areas are active
+// now, their altitudes, and for some of them the scheduled periods. An area is filled during a
+// scheduled period, as the manual says, and also while ERAM reports it active with no schedule.
+const Sched = window.SuaSched;
+const SUA_ORANGE = '#FFA500';
+let suaStatus = null, suaStatusErr = false;
+async function loadSuaStatus() {
+    if (!S.schedSua.on && !wins.has('schedsua')) return;
+    try {
+        if (!suaAreas) suaAreas = (await once('sua', () => fetch('/api/airspace/sua').then(r => r.json()))).areas || [];
+    } catch { /* the table still works without shapes */ }
+    try {
+        const r = await fetch('/api/airspace/sua-status', { cache: 'no-store' });
+        if (!r.ok) throw new Error(r.status);
+        suaStatus = Sched.rows((await r.json()).saas, suaAreas); suaStatusErr = false;
+    } catch { suaStatusErr = true; }
+    wins.get('schedsua')?.render?.();
+    dirty = true;
+}
+SwimLive.every(loadSuaStatus, 60000);
+function drawSchedSua() {
+    if (!S.schedSua.on || !suaStatus) return;
+    for (const r of Sched.shown(suaStatus, S.schedSua, Date.now())) {
+        const ph = Sched.phase(r, Date.now());
+        if (!ph) continue;
+        for (const a of r.shapes) {
+            if (!a.path) { a.path = new Path2D(); geomToPath(a.path, { type: 'Polygon', coordinates: [a.ring] }, true); }
+            if (ph === 'active') {
+                g.save();
+                g.setTransform(DPR * k, 0, 0, -DPR * k, DPR * (W / 2 - cx * k), DPR * (H / 2 + cy * k));
+                g.globalAlpha = 0.45; g.fillStyle = SUA_ORANGE; g.fill(a.path);
+                g.restore();
+            }
+            strokeLayer(a.path, SUA_ORANGE, 1.4);
+        }
+        const a = r.shapes[0];
+        if (!a) continue;
+        let x = 0, y = 0; a.ring.forEach(q => { x += q[0]; y += q[1]; });
+        const p = toScreen(y / a.ring.length, x / a.ring.length);
+        if (onScreen(p, 0)) Sched.block(r).forEach((t, i) => label(t, p[0], p[1] + i * (S.fonts.label + 2), SUA_ORANGE, S.fonts.label, 'center'));
     }
 }
 let overlayApts = null, overlayNav = null, overlayFix = null, suaAreas = null;
@@ -1392,9 +1436,8 @@ const TSD_MENUS = () => [
         '-',
         // Alarms is crossed out (inactive) in the manual's own Alerts menu diagram.
         ['Alarms...', null, { dis: true }],
-        // No SUA schedule feed is subscribed (SWIM's SAA/SUA service is not on our queues).
-        ['Show Scheduled SUA', null, { dis: true }],
-        ['Select Scheduled SUA...', null, { dis: true }],
+        ['Show Scheduled SUA', () => { S.schedSua.on = !S.schedSua.on; save(); loadSuaStatus(); dirty = true; }, { check: () => S.schedSua.on }],
+        ['Select Scheduled SUA...', openSchedSua],
         ['Show NAS Monitor', [
             ['Custom', () => TsdMonitor.open({ view: 'sector' })],
             ['ARTCC', () => TsdMonitor.open({ view: 'sector' })],
@@ -1411,8 +1454,9 @@ const TSD_MENUS = () => [
         ['WX Report...', openWxReport],
         ['RVR Report...', openRvrReport],
     ]],
-    // RAPT (Route Availability Planning Tool) is on the real menubar, grayed: no RAPT data here.
-    ['RAPT', null, { dis: true }],
+    // The manual names this menu but not its items (they are grayed for the TSD-C role), so the one
+    // item is ours: the departure route table TFMS sends.
+    ['RAPT', [['Departure Routes...', openRapt]]],
     ['Reroute', [
         ['Show Reroutes', () => { S.rr.on = !S.rr.on; save(); rebuildRrFlights(); loadReroutes(true); dirty = true; }, { check: () => S.rr.on }],
         ['Select Reroutes...', openSelectReroutes],
@@ -2211,6 +2255,75 @@ function openAptStatus() {
         };
         w.render = render; render(); loadAptStatus();
         foot(w, [['Refresh', () => loadAptStatus()], ['Close', () => w.close()]]);
+    });
+}
+
+// The RAPT table (see tsd/rapt.js for its sources). TFMS sends it for the RAPT metroplexes only.
+function openRapt() {
+    win('rapt', 'RAPT Departure Routes', w => {
+        const R = window.TsdRapt;
+        let routes = null, err = '', apt = '';
+        const cell = (r, t) => {
+            const c = (r.cells || []).find(x => x.time === t), k = c && R.status(c.status);
+            if (!c) return '<td></td>';
+            if (!k) return `<td title="status ${esc(c.status || 'not sent')}">--</td>`;
+            const [name, bg, why] = R.STATUS[k];
+            return `<td style="background:${bg};color:${k === 'YELLOW' ? '#000' : '#fff'};min-width:44px;text-align:center" title="${esc(name + ': ' + why)}">${esc(R.cellText(c))}</td>`;
+        };
+        const hm = t => { const d = new Date(t); return isNaN(d) ? esc(String(t).replace(':', '')) : d.toISOString().slice(11, 16).replace(':', ''); };
+        const render = () => {
+            if (!routes) { w.body.innerHTML = `<div class="note">${esc(err || 'Loading...')}</div>`; return; }
+            const ms = R.metroplexes(routes);
+            if (!ms.includes(apt)) apt = ms[0] || '';
+            const rows = routes.filter(r => r.metroplex === apt), cols = R.columns(rows);
+            w.body.innerHTML = !rows.length ? '<div class="note">TFMS has sent no RAPT timelines in the last 30 minutes.</div>'
+                : `<div class="row"><span class="lbl">City:</span><select id="rpApt">${ms.map(m => `<option${m === apt ? ' selected' : ''}>${esc(m)}</option>`).join('')}</select>
+                    <span class="note">CIWS ${rows[0].productTime ? hm(rows[0].productTime) + 'Z' : 'time not sent'}</span></div>
+                  <table class="grid"><tr><th>Route</th><th>Trend</th><th title="Post-impact green timer">PIG</th>${cols.map(t => `<th>${hm(t)}</th>`).join('')}</tr>
+                  ${rows.map(r => `<tr><td class="l">${esc(r.route)}</td><td class="l">${esc(r.trend || '')}</td><td>${+r.pig >= 0 ? esc(r.pig || '') : ''}</td>${cols.map(t => cell(r, t)).join('')}</tr>`).join('')}</table>
+                  <div class="note">${Object.values(R.STATUS).map(([n, c]) => `<span style="color:${c};background:#000;padding:0 3px">&#9632;</span> ${n}`).join(' &nbsp; ')}. Yellow and red cells give the echo top and where the blockage is met.</div>`;
+            const sel = w.body.querySelector('#rpApt');
+            if (sel) sel.onchange = () => { apt = sel.value; render(); };
+            fit(w);
+        };
+        const load = () => fetch('/api/tfms/rapt', { cache: 'no-store' }).then(r => r.json())
+            .then(d => { routes = d.routes || []; render(); }).catch(() => { err = 'RAPT data is not available.'; render(); });
+        w.render = render; render(); load();
+        const timer = SwimLive.every(load, 60000);
+        w.onClose = () => clearInterval(timer);
+        foot(w, [['Refresh', load], ['Close', () => w.close()]]);
+    });
+}
+
+function openSchedSua() {
+    win('schedsua', 'Select Scheduled SUA', w => {
+        const F = S.schedSua, hid = new Set(F.hidden);
+        const f = { type: F.type, artcc: F.artcc, lo: F.lo, hi: F.hi, ahead: F.ahead || 0, sched: F.sched || '' };
+        const render = () => {
+            const list = suaStatus && Sched.filter(suaStatus, f, Date.now());
+            const fac = [...new Set((suaStatus || []).map(r => r.artcc).filter(Boolean))].sort();
+            const opt = (vals, cur) => vals.map(([v, n]) => `<option value="${esc(v)}"${v === cur ? ' selected' : ''}>${esc(n)}</option>`).join('');
+            w.body.innerHTML = `<div class="row"><span class="lbl">Look Ahead:</span><select id="ssK">${opt([['0', 'All'], ...[2, 4, 6, 12, 24, 36, 48].map(h => [String(h), h + ' hours'])], String(f.ahead))}</select>
+                <span class="lbl">Type:</span><select id="ssT">${opt([['', 'All'], ...Object.entries(Sched.TYPES)], f.type)}</select>
+                <span class="lbl">ARTCC:</span><select id="ssA">${opt([['', 'All'], ...fac.map(x => [x, x])], f.artcc)}</select>
+                <span class="lbl">Altitude:</span><input class="id" type="text" id="ssL" size="3" value="${String(f.lo).padStart(3, '0')}"><input class="id" type="text" id="ssH" size="3" value="${String(f.hi).padStart(3, '0')}">
+                <span class="lbl">Schedule:</span><select id="ssS">${opt([['', 'All'], ['S', 'Static'], ['D', 'Dynamic']], f.sched)}</select></div>` +
+                (!list ? `<div class="note">${suaStatusErr ? 'SUA status is not available.' : 'Loading...'}</div>`
+                    : !list.length ? `<div class="note">${suaStatus.length ? 'No SUA matches the filters.' : 'ERAM has sent no SUA status in the last 24 hours.'}</div>`
+                        : `<table class="grid"><tr><th>Show</th><th>Name</th><th>Type</th><th>Start Time</th><th>End Time</th><th>ARTCC</th><th>Floor</th><th>Ceiling</th><th>Schedule</th><th>Controlling Agency</th><th>Last Update</th></tr>
+                    ${Sched.lines(list).map(({ r, s }) => `<tr><td><input type="checkbox" data-n="${esc(Sched.group(r, s))}"${hid.has(Sched.group(r, s)) ? '' : ' checked'}></td><td class="l">${esc(r.name)}</td><td title="${esc(Sched.TYPES[r.type] || '')}">${esc(r.type)}</td><td>${s ? Sched.ddhhmm(s.from) : ''}</td><td>${s ? Sched.ddhhmm(s.to) : ''}</td><td>${esc(r.artcc)}</td><td>${esc(s && s.lo ? Sched.fl(s.lo) : r.floor)}</td><td>${esc(s && s.hi ? Sched.fl(s.hi) : r.ceiling)}</td><td title="${esc('ERAM status: ' + (r.status || 'not sent'))}">${s ? { S: 'STATIC', D: 'DYNAMIC' }[s.type] || esc(s.type || '') : r.state === 'ON' ? 'ACTIVE' : ''}</td><td></td><td>${Sched.ddhhmm(r.seen)}</td></tr>`).join('')}</table>`) +
+                `<div class="note">Areas ERAM has reported in the last 24 hours. Controlling agency is not on the feed, and some areas come with no schedule.${list && list.some(r => !r.shapes.length) ? ' An area with no type has no matching shape and is not drawn.' : ''}</div>`;
+            const on = (id, fn) => { w.body.querySelector(id).onchange = e => { fn(e.target.value); render(); }; };
+            const alt = (v, old) => /^\d{1,3}$/.test(v.trim()) && +v <= 600 ? +v : old;
+            on('#ssK', v => { f.ahead = +v; }); on('#ssS', v => { f.sched = v; });
+            on('#ssT', v => { f.type = v; }); on('#ssA', v => { f.artcc = v; });
+            on('#ssL', v => { f.lo = alt(v, f.lo); }); on('#ssH', v => { f.hi = alt(v, f.hi); });
+            w.body.querySelectorAll('[data-n]').forEach(c => { c.onchange = () => { if (c.checked) hid.delete(c.dataset.n); else hid.add(c.dataset.n); render(); }; });
+            fit(w);
+        };
+        const apply = () => { Object.assign(F, f, { hidden: [...hid] }); save(); dirty = true; };
+        w.render = render; render(); setTimeout(loadSuaStatus);
+        foot(w, [['OK', () => { apply(); w.close(); }], ['Apply', apply], ['Cancel', () => w.close()]]);
     });
 }
 

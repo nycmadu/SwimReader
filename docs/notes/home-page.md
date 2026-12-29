@@ -129,3 +129,20 @@ The home page is now served through `AssetVersion.Stamp`, like `/stars` and `/ai
 inherit `tfmws/ws.css`'s black scope background, so a slow picker or Server Monitor looked like a
 black screen. The STARS picker now starts its four per-ARTCC requests together and shows the
 ARTCC list without waiting for `/api/replay/range`.
+
+**System > Full Screen** (user 12-24, for an iPad) toggles the browser's full screen on the whole
+desktop, with the webkit-prefixed API as a fallback for older iPadOS Safari. iPhone Safari has no
+element full screen, so the item is grayed there (phones get the card page anyway). Products that
+open in a new tab leave full screen, since a new tab is a new page.
+
+On an iPad in full screen, Safari draws its clock and close button over the top of the page, and
+without `viewport-fit=cover` it left bands of desktop color above and below the panels (user 12-24).
+The home page now sets `viewport-fit=cover`, and `tfmws/ws.css` grows both panels by
+`env(safe-area-inset-top/bottom)`. Their color now reaches the screen edges, and the menus sit
+below the clock. The insets are 0 everywhere else, so nothing changes on a computer. ASDE-X got the
+same treatment on its top DCB and status bar.
+
+The safe-area inset reads 0 in element full screen, so the iPad status bar then covered the panel
+(user 12-24). `shared/fs-inset.js` sets `--fs-top: 32px` on `<html>` while an iPad (touch plus a
+Safari "Macintosh" or iPad user agent) is in full screen. The top panel and ASDE-X's top DCB grow
+by the larger of that and the inset. A page can't hide the status bar itself.

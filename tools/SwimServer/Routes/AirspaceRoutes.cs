@@ -34,6 +34,31 @@ static class AirspaceRoutes
             }, ctx.JsonOpts);
         });
 
+        // Live special activity airspace status (SFDPS AIXM). `areas` names the matching areas of
+        // /api/airspace/sua, so a page can put the status on a shape; empty when no name matches.
+        app.MapGet("/api/airspace/sua-status", async () =>
+        {
+            var byKey = (await Sua(ctx) ?? new()).Select(a => a.Name).Distinct().ToLookup(SaaStatus.Key);
+            var now = DateTime.UtcNow;
+            return Results.Json(new
+            {
+                ts = now, messages = ctx.Airspace.Saa.Messages,
+                saas = ctx.Airspace.Saa.All(now).Select(e =>
+                {
+                    // The altitudes of the period under way or next, when the schedule has its own.
+                    var ahead = e.Ahead(now);
+                    var next = ahead.FirstOrDefault();
+                    return new
+                    {
+                        name = e.Name, facility = e.Facility, status = e.Status, state = e.State,
+                        lo = next?.LowFt ?? e.LowFt, hi = next?.HighFt ?? e.HighFt, since = e.Since, seen = e.Seen,
+                        schedule = ahead.Select(s => new { type = s.Type, from = s.From, to = s.To, lo = s.LowFt, hi = s.HighFt }),
+                        areas = byKey[SaaStatus.Key(e.Name)],
+                    };
+                }),
+            }, ctx.JsonOpts);
+        });
+
         // ERAM Fixed Airspace Volumes from vNAS. Registered BEFORE "/api/airspace/{facility}" so
         // the literal "favs" can't be taken for a facility id (same rule as /asdex/ws/{airport}).
         app.MapGet("/api/airspace/favs", () => Results.Json(ctx.EramAirspace.Status(), ctx.JsonOpts));
@@ -79,9 +104,9 @@ static class AirspaceRoutes
 
         app.MapGet("/api/debug/aixm", () => Results.Json(ctx.Airspace.DebugInfo(), ctx.JsonOpts));
 
-        app.MapGet("/api/debug/aixm/sample", () =>
+        app.MapGet("/api/debug/aixm/sample", (string? kind) =>
         {
-            var xml = ctx.Airspace.GetSampleXml();
+            var xml = kind == "saa" ? ctx.Airspace.Saa.SampleXml : ctx.Airspace.GetSampleXml();
             if (xml is null) return Results.NotFound(new { error = "no AIXM sample captured yet" });
             return Results.Content(xml, "application/xml");
         });

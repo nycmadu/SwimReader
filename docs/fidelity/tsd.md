@@ -102,7 +102,7 @@ TCQS: TSD-C (thin client) users do not get a Flights menu; the full TSD does. We
 | Airport alerts (arrivals and departures separately) | RM "Show Alerts" | APPROX | MAP from the user, else AAR/ADR per 15 min |
 | Airport Status window and map overlay | fly.faa.gov (via vatflow) | OURS | Not a TSD function. Kept because it summarizes TBFM holding and ground stops; OPEN decision |
 | Alarms | RM (crossed out in the RM's own diagram) | GRAYED | |
-| Show / Select Scheduled SUA | RM | GRAYED | Not built. SFDPS does send special activity airspace status, which we drop (`docs/notes/swim-coverage.md`); whether it carries schedules is unchecked |
+| Show / Select Scheduled SUA: orange outline and fill, data block, table with filters and Show boxes | RM ch. 5, pp. 5-57 to 5-72 | APPROX | Areas ERAM reports on SFDPS, matched by name to the FAA layer's shapes. An area is also filled while ERAM reports it active with no schedule, and then the data block has no times. Only areas ERAM has sent in the last 24 hours are listed. Controlling Agency is blank (not on the feed). Not built: File (Save, Recall, Print) and Functions (Customize Columns) menus. An area whose name matches no shape is listed, not drawn |
 | Show NAS Monitor > Custom / ARTCC / System Summary | RM | REAL | See NAS Monitor below |
 | Show NAS Monitor > Canadian | RM | GRAYED | TFMS sector names do not mark Canadian sectors |
 | Preferences | RM | GRAYED | Not built |
@@ -150,7 +150,7 @@ TCQS: TSD-C (thin client) users do not get a Flights menu; the full TSD does. We
 
 | Item | Source | Status | Ours / reason |
 |---|---|---|---|
-| RAPT menu | SCR | GRAYED | Not built. TFMS does send RAPT timelines, which we drop (`docs/notes/swim-coverage.md`) |
+| RAPT menu > Departure Routes | SCR; IDRP CDM training deck slides 6-9; MIT Lincoln Laboratory RAPT tech note | APPROX | Built 2026-12-24 from TFMS `raptTimelineMessage`. The menu name is on the real screen, but its items are in no manual we have (the RM grays the menu for TSD-C), so the one item and the window frame are ours. Route rows, five-minute departure columns, the four colors and their meanings, and echo top plus location on yellow and red only follow the deck. PIG and Trend are the feed's own fields. IDRP's demand count, fixes and flight list are not in the feed and are left out |
 | Show Reroutes | RM | REAL | No quick key in the RM; the old R key was removed (R is Alerts Report) |
 | Select Reroutes | RM | APPROX | Reroutes come from ATCSCC advisories on fly.faa.gov, not TFMS |
 | Monitor All Reroutes | RM | APPROX | Renamed from "Examine Reroutes" 2026-12-20. Flight list form not yet compared (OPEN) |
