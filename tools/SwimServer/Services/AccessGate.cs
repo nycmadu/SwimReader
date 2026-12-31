@@ -69,6 +69,9 @@ public sealed class AccessGate
         if (string.IsNullOrEmpty(path)) return false;
         return Is(path, LoginPath) || Is(path, SetupPath)
             || Is(path, "/manifest.webmanifest") || Is(path, "/sw.js")
+            // What the login screen itself is drawn with.
+            || Is(path, "/gate/gate.css") || Is(path, "/gate/gate.js")
+            || Is(path, "/shared/gtk.js") || Is(path, "/shared/gtk-theme.css")
             || Is(path, "/offline.html") || Is(path, "/favicon.ico")
             || (path.StartsWith("/icons/", StringComparison.OrdinalIgnoreCase) && !path.Contains(".."));
     }
@@ -170,7 +173,8 @@ public sealed class AccessGate
         {
             if (IsLocalService(ctx)) { await next(); return; }
             if (WantsPage(ctx.Request))
-                ctx.Response.Redirect(LoginPath + "?r=" + Uri.EscapeDataString(ctx.Request.Path + ctx.Request.QueryString));
+                // Drawn at the address that was asked for, so signing in is part of the page.
+                await SignInScreen(ctx, SafeReturn(ctx.Request.Path + ctx.Request.QueryString), 401).ExecuteAsync(ctx);
             else
                 await Refuse(ctx, 401, "sign in at " + LoginPath);
             return;
@@ -198,21 +202,20 @@ public sealed class AccessGate
 
     // ── Sign in, sign out, first admin ───────────────────────────────────────
 
+    IResult SignInScreen(HttpContext ctx, string ret, int status) =>
+        !_accounts.NeedsFirstAdmin ? AccountPages.Login(ctx, ret, null, status)
+        : IsDirectLocal(ctx) ? Results.Redirect(SetupPath) : AccountPages.Locked(ctx);
+
     void MapSignIn(WebApplication app)
     {
-        app.MapGet(LoginPath, (HttpContext ctx) =>
-        {
-            if (_accounts.NeedsFirstAdmin)
-                return IsDirectLocal(ctx) ? Results.Redirect(SetupPath) : AccountPages.Locked(ctx);
-            return AccountPages.Login(ctx, SafeReturn(ctx.Request.Query["r"]));
-        });
+        app.MapGet(LoginPath, (HttpContext ctx) => SignInScreen(ctx, SafeReturn(ctx.Request.Query["r"]), 200));
 
         app.MapPost(LoginPath, async (HttpContext ctx) =>
         {
             var form = await Form(ctx);
             var ret = SafeReturn(form["r"]);
             var (account, problem) = await Check(ctx, form["u"], form["p"]);
-            if (account is null) return AccountPages.Login(ctx, ret, problem);
+            if (account is null) return AccountPages.Login(ctx, ret, problem, 401);
             SignIn(ctx, account);
             return Results.Redirect(account.MustChange ? AccountPath : ret);
         }).DisableAntiforgery();

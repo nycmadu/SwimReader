@@ -87,10 +87,11 @@
             const up = stdds.reachable !== false;
             rows.push('<tr><td><b>SwimReader.Server</b> <span class="dim">(swimreader-stdds, :5000)</span></td>'
                 + '<td>' + (up ? (stdds.connected ? '<span class="st ok">Running</span>' : '<span class="st warn">Not connected</span>')
-                    : '<span class="st bad">Unreachable</span>') + '</td>'
+                    : '<span class="st bad" title="' + esc(stdds.error) + '">Unreachable</span>') + '</td>'
                 + '<td class="n dim">\u2014</td><td class="n dim">\u2014</td><td class="n dim">\u2014</td><td class="n dim">\u2014</td><td class="n dim">\u2014</td>'
                 + '<td>' + (up ? dur(stdds.uptimeSec) : '\u2014') + '</td></tr>');
         }
+        if (stdds && stdds.reachable === false && stdds.error) rows.push('<tr><td colspan="8" class="bad">' + esc(stdds.error) + '</td></tr>');
         $('procTable').tBodies[0].innerHTML = rows.join('') || '<tr><td colspan="8" class="dim">Loading\u2026</td></tr>';
         if (!sys) return;
         const cl = (sys.wsByFeed || []).map(f => '<tr><td>' + esc(f.feed) + '</td><td class="n">' + esc(f.count) + '</td></tr>');
@@ -138,7 +139,7 @@
         } else {
             $('stddsSub').textContent = stdds && stdds.reachable === false ? 'unreachable' : '';
             $('stddsTable').tBodies[0].innerHTML = '<tr><td colspan="6" class="dim">'
-                + (stdds && stdds.reachable === false ? 'The service on port 5000 did not answer.' : 'Loading\u2026') + '</td></tr>';
+                + (stdds && stdds.reachable === false ? 'The service on port 5000 did not answer. ' + esc(stdds.error || '') : 'Loading\u2026') + '</td></tr>';
         }
 
         const loss = feeds.filter(f => f.state === 'loss'), watch = feeds.filter(f => ['lagging', 'saturated', 'silent'].includes(f.state));

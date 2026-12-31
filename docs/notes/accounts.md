@@ -32,6 +32,13 @@ reopen first-run setup.
 Admins add people at `/account`. The page shows a temporary password once; it must be changed at the
 first sign-in, and nothing else opens until then.
 
+## The look
+
+The login screen is the home desktop's greeter, drawn at whatever address was asked for. It and
+`/account` are styled by `wwwroot/gate/` with `shared/gtk.js` and `gtk-theme.css`, so they follow
+System > Dark Theme, and phones get the card page's dark style. Those four files are public; a page
+drawn before sign-in cannot load anything else.
+
 ## Rules a change must keep
 
 - **Deny by default.** Only `IsPublic` answers without a login. `Install` is called before the
@@ -52,6 +59,7 @@ first sign-in, and nothing else opens until then.
 ## Not covered
 
 - The STARS service run on its own (`swimreader-stdds` on the Pi) still listens on `0.0.0.0:5000`
-  with no login. The copy the local edition starts is bound to 127.0.0.1.
+  with no login. The copy the local edition starts is bound to 127.0.0.1,
+  and `StarsProcess` restarts it if it exits and shows the reason in the Server Monitor.
 - Desktop DGScope clients and scripts that used the site through its public address cannot sign in:
   Basic Auth is no longer accepted.

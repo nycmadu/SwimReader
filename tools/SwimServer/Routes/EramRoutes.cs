@@ -485,7 +485,7 @@ static class EramRoutes
             }
             catch (Exception ex)
             {
-                return Results.Json(new { service = "STDDS", reachable = false, error = ex.Message },
+                return Results.Json(new { service = "STDDS", reachable = false, error = StarsProcess.Problem ?? ex.Message },
                     ctx.JsonOpts);
             }
         });

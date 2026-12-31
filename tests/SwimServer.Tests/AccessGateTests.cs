@@ -21,6 +21,9 @@ public class AccessGateTests
     [InlineData("/api/stats", false)]
     [InlineData("/account", false)]
     [InlineData("/setup", false)]
+    [InlineData("/gate/gate.css", true)]
+    [InlineData("/shared/gtk.js", true)]
+    [InlineData("/shared/gtk.css", false)]
     [InlineData("/gate/login/x", false)]
     [InlineData("/sw.js.map", false)]
     [InlineData("/icons/../api/stats", false)]
@@ -222,7 +225,8 @@ public sealed class AccessGatePipelineTests : IAsyncLifetime
         }
         c.DefaultRequestHeaders.Add("Accept", "text/html");
         var page = await c.GetAsync("/tsd?x=1");
-        Assert.Equal("/gate/login?r=%2Ftsd%3Fx%3D1", page.Headers.Location!.ToString());
+        Assert.Equal(HttpStatusCode.Unauthorized, page.StatusCode);
+        Assert.Contains("name=\"r\" value=\"/tsd?x=1\"", await page.Content.ReadAsStringAsync());
         Assert.Equal(HttpStatusCode.Unauthorized, (await Post(c, "/gate/login", "u", "chris", "p", "wrong password")).StatusCode);
     }
 
@@ -299,5 +303,15 @@ public sealed class AccessGatePipelineTests : IAsyncLifetime
         Assert.Equal("secret", await c.GetStringAsync("/api/secret"));
         await c.PostAsync("/api/logout", null);
         Assert.Equal(HttpStatusCode.Unauthorized, (await c.GetAsync("/api/secret")).StatusCode);
+    }
+}
+
+public class StarsProcessTests
+{
+    [Fact]
+    public void ABusyPortIsExplained()
+    {
+        Assert.Contains("Port 5000 is in use", StarsProcess.Explain("System.IO.IOException: Failed to bind to address http://127.0.0.1:5000: address already in use."));
+        Assert.Null(StarsProcess.Explain(null));
     }
 }
