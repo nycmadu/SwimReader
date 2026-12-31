@@ -46,6 +46,7 @@ main { flex: 1; min-height: 0; overflow: auto; padding: 8px 10px; }
     border: 1px solid var(--g-dark); background: var(--g-base); }
 .meter i { display: block; height: 100%; background: var(--g-sel); }
 .verdict { padding: 6px 2px; }
+td.bad { color: var(--g-bad); }
 .verdict .bad { color: var(--g-bad); font-weight: bold; }
 .verdict .warn { color: var(--g-warn); font-weight: bold; }
 .verdict .ok { color: var(--g-ok); font-weight: bold; }

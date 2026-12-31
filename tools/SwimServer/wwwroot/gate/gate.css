@@ -1,0 +1,72 @@
+/* The login screen and the account page (Services/AccountPages.cs). Served without a sign-in, so
+   it may depend only on files in AccessGate.IsPublic. Two looks, chosen by shared/gtk.js like every
+   other page: the card home page's dark style on phones, the GNOME desktop's under html.gtk. */
+* { box-sizing: border-box; }
+html, body { margin: 0; min-height: 100%; }
+[hidden] { display: none; }
+input, select, button { font: inherit; }
+.row { display: flex; flex-wrap: wrap; gap: 6px; }
+.scroll { overflow-x: auto; }
+.pfill { flex: 1; }
+table { border-collapse: collapse; width: 100%; }
+th, td { text-align: left; padding: 7px 10px; white-space: nowrap; }
+.ok { overflow-wrap: anywhere; }
+.face { display: none; }
+
+/* ── Phones: the card page's style (home/home.css) ── */
+body { background: #000; color: #ccc; font: 14px/1.5 Consolas, 'Courier New', monospace; }
+.lpanel { display: flex; flex-wrap: wrap; gap: 4px 12px; padding: 12px 18px; background: #0a0a0a; border-bottom: 1px solid #333; font-size: 11px; color: #888; }
+.lpanel b { color: #cccc44; font-weight: normal; font-size: 16px; letter-spacing: 3px; text-transform: uppercase; }
+.pnfo, .warn { color: #d07070; }
+.lbox { max-width: 420px; margin: 8vh auto 0; padding: 0 18px; }
+.lhead, h1, h2 { color: #cccc44; font-weight: normal; letter-spacing: 1px; margin: 0 0 12px; }
+.lhead { font-size: 18px; } h1 { font-size: 18px; } h2 { font-size: 14px; }
+.field { display: block; margin: 0 0 14px; }
+.field label { display: block; margin-bottom: 4px; color: #aaa; font-size: 13px; }
+.field input, .field select { width: 100%; padding: 11px; font-size: 16px; background: #111; color: #eee; border: 1px solid #444; }
+button { padding: 9px 14px; background: #1a1a1a; color: #cccc44; border: 1px solid #555; cursor: pointer; }
+.lbtns button { width: 100%; padding: 12px; font-size: 16px; }
+:focus-visible { outline: 2px solid #cccc44; outline-offset: 1px; }
+a { color: #cccc44; }
+.dim { color: #999; font-size: 12px; } .err { color: #ff7b7b; } .ok { color: #7ddc7d; }
+.lfoot { margin: 40px 0 20px; padding: 0 18px; text-align: center; font-size: 11px; color: #888; }
+.acct { max-width: 760px; margin: 0 auto; padding: 18px; }
+.acct section { border-top: 1px solid #333; padding: 16px 0; }
+.acct .field { max-width: 420px; }
+th { color: #aaa; font-weight: normal; } th, td { border-bottom: 1px solid #2a2a2a; }
+
+/* ── Desktop: a GDM-style greeter in the look of the home page desktop ── */
+html.gtk body { font: 12px/1.4 'DejaVu Sans', 'Bitstream Vera Sans', Verdana, sans-serif; color: var(--g-fg); background: var(--g-bg); }
+html.gtk .greeter { min-height: 100vh; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 22px; padding: 45px 10px 20px;
+    background: radial-gradient(ellipse at 50% 40%, #4a73a3, #1f3a5c 70%); }
+html.gtk .lpanel { position: absolute; top: 0; left: 0; right: 0; height: 25px; flex-wrap: nowrap; align-items: center; padding: 0 10px; gap: 10px; white-space: pre;
+    color: var(--g-fg); font-size: 12px; font-weight: bold; background: linear-gradient(#f7f6f5, #edeceb 60%, #e2e0dd); border-bottom: 1px solid var(--g-edge); }
+html.gtk .lpanel b { color: inherit; font-size: 13px; font-weight: bold; letter-spacing: 0; text-transform: none; }
+html.gtk .lpanel .sub { color: var(--g-fg2); font-weight: normal; }
+html.gtk .pnfo { color: #c00000; letter-spacing: 1px; }
+html.gtk .lbox { width: 400px; max-width: 100%; margin: 0; padding: 16px 18px 14px; background: var(--g-bg); border: 1px solid var(--g-dark); border-radius: 6px; box-shadow: 0 4px 18px rgba(0,0,0,.5); }
+html.gtk .lhead { display: flex; align-items: center; gap: 12px; font-size: 16px; font-weight: bold; letter-spacing: 0; color: var(--g-fg); }
+html.gtk .face { display: block; width: 40px; height: 40px; flex: none; border: 1px solid var(--g-dark); border-radius: 3px; background: linear-gradient(#dfe7f1, #b9c8dc); position: relative; overflow: hidden; }
+html.gtk .face::before { content: ''; position: absolute; left: 12px; top: 7px; width: 14px; height: 14px; border-radius: 50%; background: #5d7fa8; }
+html.gtk .face::after { content: ''; position: absolute; left: 6px; top: 24px; width: 26px; height: 22px; border-radius: 13px 13px 0 0; background: #5d7fa8; }
+html.gtk .field { display: flex; align-items: center; gap: 8px; margin: 0 0 9px; }
+html.gtk .field label { width: 130px; flex: none; margin: 0; color: inherit; font-size: 12px; }
+html.gtk .field input, html.gtk .field select { flex: 1; width: auto; min-width: 0; padding: 3px 5px; font-size: 12px; color: var(--g-fg); background: var(--g-base); border: 1px solid var(--g-entry-edge); }
+html.gtk button { min-width: 80px; width: auto; padding: 3px 10px; font-size: 12px; color: var(--g-fg); background: var(--g-btn); border: 1px solid var(--g-dark); border-radius: 3px; cursor: default; }
+html.gtk button:hover { background: var(--g-btn-hi); }
+html.gtk .lbtns { display: flex; justify-content: flex-end; }
+html.gtk :focus-visible { outline: 2px solid var(--g-sel); outline-offset: 0; }
+html.gtk a { color: var(--g-link); }
+html.gtk .dim { color: var(--g-fg2); font-size: 11px; } html.gtk .err { color: var(--g-bad); } html.gtk .ok { color: var(--g-ok); }
+html.gtk .lfoot { margin: 0; color: #e8eef6; line-height: 1.6; text-shadow: 0 1px 2px #000; }
+html.gtk .lfoot .warn { color: #ffb0b0; }
+html.gtk .acct { padding: 14px; }
+html.gtk h1 { font-size: 16px; font-weight: bold; letter-spacing: 0; color: var(--g-fg); }
+html.gtk h2 { font-size: 12px; font-weight: bold; letter-spacing: 0; color: var(--g-fg); margin-bottom: 8px; }
+html.gtk .acct section { margin: 0 0 10px; padding: 10px 12px; border: 1px solid var(--g-edge); border-radius: 3px; }
+html.gtk .scroll { background: var(--g-base); border: 1px solid var(--g-edge); }
+html.gtk th { color: var(--g-fg); background: var(--g-hdr); border-bottom: 1px solid var(--g-edge); padding: 4px 8px; }
+html.gtk td { border-bottom: 1px solid var(--g-line); padding: 4px 8px; }
+html.gtk-dark .greeter { background: radial-gradient(ellipse at 50% 40%, #2a4363, #0f1c2c 70%); }
+html.gtk-dark .lpanel { background: linear-gradient(#4a4846, #3a3a38 60%, #333331); }
+html.gtk-dark .pnfo { color: #ff6b6b; }
