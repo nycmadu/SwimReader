@@ -39,10 +39,8 @@ uninstall and reinstall once.
 
 ## Signing in
 
-The site's gate is HTTP Basic Auth, and an Android WebView never shows a Basic Auth prompt.
-The shell appends `SwimReaderApp` to its user agent, and the server sends that user agent to
-`/gate/login` instead of a 401. After one sign-in a session cookie (a year, bound to the
-password) carries it. Changing `SWIM_GATE_PASS` signs every device out.
+Sign in with your account on the site's login page. The session lasts 30 days, or until an
+admin disables the account or resets its password.
 
 ## Building locally
 

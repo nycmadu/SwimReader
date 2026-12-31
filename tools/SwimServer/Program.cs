@@ -53,8 +53,8 @@ if (Directory.Exists(Path.Combine(AppContext.BaseDirectory, "wwwroot")))
 // A downloadable Windows build users run on their own machine. Local mode is ON when
 // SWIM_LOCAL is set, a config file exists next to the exe, OR no SWIM credentials are
 // present in the environment (a fresh download). In local mode we load that config file
-// into the environment, expose the /setup credential page, bind to localhost only, run
-// WITHOUT the auth gate, disable the idle timeout, and auto-open the browser.
+// into the environment, expose the /setup credential page (admins only), bind to localhost
+// only, disable the idle timeout, and auto-open the browser.
 var configPath = Path.Combine(AppContext.BaseDirectory, "swimreader.config.json");
 bool haveEnvCreds =
     !string.IsNullOrEmpty(Environment.GetEnvironmentVariable("SFDPS_USER"))
@@ -75,7 +75,7 @@ if (localMode && File.Exists(configPath))
     }
     catch (Exception ex) { Console.Error.WriteLine("[config] load error: " + ex.Message); }
 }
-if (localMode) Console.WriteLine("[LOCAL] Running in local edition mode (localhost, no auth gate, /setup enabled)");
+if (localMode) Console.WriteLine("[LOCAL] Running in local edition mode (localhost, /setup enabled)");
 
 var host = Environment.GetEnvironmentVariable("SFDPS_HOST") ?? "tcps://ems2.swim.faa.gov:55443";
 var vpn = Environment.GetEnvironmentVariable("SFDPS_VPN") ?? "FDPS";
@@ -539,57 +539,10 @@ app.Use(async (ctx, next) =>
     await next();
 });
 
-// ── Private-access gate ──────────────────────────────────────────────────────
-// HTTP Basic Auth scoped to ONE public hostname (e.g. a personal swim.<domain>
-// deployment). Keeps the tool private (personal use, no public distribution)
-// without needing Cloudflare Access. Matched by Host, so it never touches local
-// access, the DGScope feed, or any other hostname. No-op unless all three of
-// SWIM_GATE_HOST / SWIM_GATE_USER / SWIM_GATE_PASS are set.
-// Basic Auth for browsers, a session cookie for everything after (and for the Android app, whose
-// WebView cannot show a Basic prompt and signs in at /gate/login instead), and a few public paths
-// so the site can be installed. See Services/AccessGate.cs.
-var gate = AccessGate.FromEnvironment();
-if (gate is not null)
-{
-    app.Use(async (ctx, next) =>
-    {
-        if (gate.Applies(ctx) && !AccessGate.IsPublic(ctx.Request.Path.Value))
-        {
-            if (gate.CheckCookie(ctx.Request.Cookies[AccessGate.CookieName])) { await next(); return; }
-            if (gate.CheckBasic(ctx.Request.Headers.Authorization.ToString()))
-            {
-                gate.IssueCookie(ctx);   // so a later request without the header still passes
-                await next();
-                return;
-            }
-            if (AccessGate.WantsLoginPage(ctx.Request) && HttpMethods.IsGet(ctx.Request.Method))
-            {
-                var ret = ctx.Request.Path + ctx.Request.QueryString;
-                ctx.Response.Redirect(AccessGate.LoginPath + "?r=" + Uri.EscapeDataString(ret));
-                return;
-            }
-            ctx.Response.StatusCode = 401;
-            ctx.Response.Headers["WWW-Authenticate"] = "Basic realm=\"SwimReader\", charset=\"UTF-8\"";
-            return;
-        }
-        await next();
-    });
-    app.MapGet(AccessGate.LoginPath, (HttpContext ctx) =>
-        Results.Content(AccessGate.LoginHtml(AccessGate.SafeReturn(ctx.Request.Query["r"]), false), "text/html"));
-    app.MapPost(AccessGate.LoginPath, async (HttpContext ctx) =>
-    {
-        var form = await ctx.Request.ReadFormAsync();
-        var ret = AccessGate.SafeReturn(form["r"]);
-        if (gate.CheckCredentials(form["u"], form["p"]))
-        {
-            gate.IssueCookie(ctx);
-            return Results.Redirect(ret);
-        }
-        await Task.Delay(1000);   // slows guessing to the same pace a person types
-        return Results.Content(AccessGate.LoginHtml(ret, true), "text/html", statusCode: 401);
-    }).DisableAntiforgery();
-    Console.WriteLine("[GATE] Private gate active (Basic Auth + session cookie)");
-}
+// ── Private-access gate (Services/AccessGate.cs) ─────────────────────────────
+// Every request below this line needs a signed-in account, in every mode and on every hostname,
+// the local edition included: people put tunnels in front of it.
+AccessGate.Open("accounts").Install(app);
 
 // ── Local edition: setup page + config save (Routes/SetupRoutes.cs) ───────────
 if (localMode)

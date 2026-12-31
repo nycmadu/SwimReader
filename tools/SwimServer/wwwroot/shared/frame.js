@@ -81,9 +81,8 @@
 // ── Operator view toggle (private, unlabeled) ───────────────────────────────
 // When signed in, the build/updated footer turns green, and on a phone or narrow screen (the old
 // style) a small "exit" chip shows. On a desktop browser the GNOME home desktop's System > Log Out
-// signs out, so pages carry no chip there (user, 12-21). To sign in: 5 clicks/taps within 4s in the very BOTTOM-RIGHT CORNER of
-// the window (coordinate-based, so it works on every page and over any content),
-// or 5 on the page footer → the browser's native sign-in. Nothing is labeled.
+// signs out, so pages carry no chip there (user, 12-21). "Signed in" here means as an admin: the
+// login (Services/AccessGate.cs) sets the sv cookie for that role.
 (function () {
     function hasCookie(n) {
         return document.cookie.split('; ').some(function (r) { return r.indexOf(n + '=') === 0; });
@@ -118,30 +117,4 @@
         };
         if (document.body) mkBadge(); else document.addEventListener('DOMContentLoaded', mkBadge);
     }
-
-    // 5 hits within 4s → native browser sign-in for this page.
-    var taps = [];
-    function hit() {
-        if (signedIn) return;
-        var now = Date.now();
-        taps.push(now);
-        taps = taps.filter(function (t) { return now - t <= 4000; });
-        if (taps.length >= 5) {
-            taps = [];
-            location.href = '/api/login?r=' + encodeURIComponent(location.pathname + location.search);
-        }
-    }
-
-    // Primary trigger: bottom-right corner, by coordinates, on the capture phase so it
-    // fires no matter what element is there or whether it stops propagation.
-    document.addEventListener('click', function (e) {
-        if (e.clientX >= window.innerWidth - 64 && e.clientY >= window.innerHeight - 64) hit();
-    }, true);
-
-    // Secondary: the page footer, when a page has one.
-    var attachFooter = function () {
-        var f = document.querySelector('footer');
-        if (f) f.addEventListener('click', hit, true);
-    };
-    if (document.body) attachFooter(); else document.addEventListener('DOMContentLoaded', attachFooter);
 })();

@@ -8,8 +8,8 @@ ATC-style displays, data explorers, a route/dispatch finder, a cross-source "tra
 and a Telegram bot.
 
 **Deployment note:** the public deployment is intentionally minimal and **login-gated** (personal use, not
-public redistribution — see the FAA LADD/TOS discussion in memory). Env-driven host-scoped HTTP Basic Auth
-(`SWIM_GATE_HOST`/`USER`/`PASS` in Program.cs) gates one public hostname; unset = open (local use). All
+public redistribution — see the FAA LADD/TOS discussion in memory). `Services/AccessGate.cs` puts every
+path behind a named account in every mode, the local edition included ([`accounts.md`](docs/notes/accounts.md)). All
 frontends share the ERAM-yellow dark theme; the home page carries a cover title, not "FAA SWIM".
 
 ## IMPORTANT: Reference Documentation
@@ -79,6 +79,7 @@ date hold the same material.)
 | Airport Operations board (`/airport/{id}`) | [`airport-ops-board.md`](docs/notes/airport-ops-board.md) |
 | The ERAM scope's opening snapshot (why it used to take forever) | [`eram-snapshot-size.md`](docs/notes/eram-snapshot-size.md) |
 | The SYSTEM group is operator-only (`LaddService.OperatorView`) | [`operator-only-system-group.md`](docs/notes/operator-only-system-group.md) |
+| Accounts, sessions and the login in front of everything | [`accounts.md`](docs/notes/accounts.md) |
 | The home page (`/`) lists entry points, not every page | [`home-page.md`](docs/notes/home-page.md) |
 | Live Client Count (`/api/system`) | [`live-client-count.md`](docs/notes/live-client-count.md) |
 | API Reference (`/api-docs`) | [`api-reference.md`](docs/notes/api-reference.md) |

@@ -1,5 +1,9 @@
 # The SYSTEM group is operator-only (`LaddService.OperatorView`)
 
+> **Since 2026-12-31 the operator is an account with the admin role** ([`accounts.md`](accounts.md)).
+> The `/login` Basic dialog, the `laddKey` sign-in and the 5-tap gesture described below are gone;
+> a signed-in member is never the operator, key or no key. The loopback reasoning still holds.
+
 Since 2026-12-21 the desktop's **Server Monitor** (`/sysmon`, System > Administration) is the
 main reader of these endpoints; the SYSTEM cards remain on `/cards` for phones. The page itself is
 public and shows a sign-in note on a 403.

@@ -39,10 +39,12 @@ done
 # SwimServer serves pages from its working directory, as it does in tools/SwimServer.
 cp -r "$repo/tools/SwimServer/wwwroot" "$tmp/swimserver/"
 
+smoke_pass=$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')
 # A feed host that is no machine's name keeps FeedGuard closed. Credentials that happen to be
 # in the caller's environment are dropped too, so nothing here can bind a queue or run the bot.
 clean=(env -i "PATH=$PATH" "HOME=$tmp" "SWIM_FEED_HOST=smoke-test-has-no-feed" DOTNET_NOLOGO=1)
 (cd "$tmp/swimserver" && exec "${clean[@]}" SWIM_LOCAL=1 SWIM_NO_OPEN=1 SWIM_NO_STARS=1 "SWIM_PORT=$swim_port" \
+    SWIM_ADMIN_USER=smoke "SWIM_ADMIN_PASS=$smoke_pass" \
     "$dotnet" bin/SwimServer.dll) > "$tmp/swimserver.log" 2>&1 & swim=$!; pids+=($swim)
 (cd "$tmp/stdds" && exec "${clean[@]}" "Kestrel__Endpoints__Http__Url=http://127.0.0.1:$stdds_port" \
     "$dotnet" bin/SwimReader.Server.dll) > "$tmp/stdds.log" 2>&1 & stdds=$!; pids+=($stdds)
@@ -50,12 +52,17 @@ clean=(env -i "PATH=$PATH" "HOME=$tmp" "SWIM_FEED_HOST=smoke-test-has-no-feed" D
 answers() {   # answers PID URL
     for _ in $(seq 60); do
         kill -0 "$1" 2>/dev/null || fail "process for $2 exited"
-        if curl --noproxy '*' -fsS --max-time 5 -o /dev/null "$2" 2>/dev/null; then echo "ok  $2"; return; fi
+        if curl --noproxy '*' -fsS --max-time 5 -b "$tmp/cookies" -o /dev/null "$2" 2>/dev/null; then echo "ok  $2"; return; fi
         sleep 1
     done
     fail "$2 never answered"
 }
 answers $swim  "http://127.0.0.1:$swim_port/api/stats"
+# Every page needs a sign-in: refused without one, served with one.
+code=$(curl --noproxy '*' -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:$swim_port/eram")
+[ "$code" = 401 ] || fail "/eram answered $code without a sign-in"
+curl --noproxy '*' -fsS -c "$tmp/cookies" -o /dev/null --data-urlencode u=smoke --data-urlencode "p=$smoke_pass" \
+    "http://127.0.0.1:$swim_port/gate/login" || fail "could not sign in"
 answers $swim  "http://127.0.0.1:$swim_port/eram"
 answers $stdds "http://127.0.0.1:$stdds_port/health"
 

@@ -27,6 +27,9 @@ static class StarsProcess
         // Pin the port the proxy dials. Env is inherited, so the SCDSCONNECTION__* values that
         // Program.cs loaded from swimreader.config.json reach the child without a second copy.
         psi.Environment["ASPNETCORE_URLS"] = Url;
+        // Its appsettings.json names an endpoint on every interface, which beats ASPNETCORE_URLS
+        // and would put the feed on the LAN with no login. Override that too.
+        psi.Environment["Kestrel__Endpoints__Http__Url"] = Url;
 
         try
         {

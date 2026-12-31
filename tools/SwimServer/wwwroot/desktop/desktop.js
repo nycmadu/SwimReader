@@ -10,8 +10,8 @@
 //            their replica looks (user 12-21: integrate the TMU workstation into the desktop).
 //   web      everything else: a Firefox window on this desktop.
 // A link or window.open inside any window that points at a product opens the product instead.
-// The login screen signs in to the operator view (POST /api/session, the same check as /login);
-// Guest goes straight in. Build info and the footnote are on the login screen and in About.
+// The account's name on the panel and System > Account open /account. Build info and the footnote
+// are in About.
 (function () {
     'use strict';
     const $ = id => document.getElementById(id);
@@ -384,7 +384,6 @@
                 build.when = d.toLocaleString('en-US', { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' });
             }
         } catch { /* keep the dashes */ }
-        $('lbuild').textContent = 'build ' + (build.commit || '--') + (build.when ? ', ' + build.when : '');
     }
 
     // ── Menus ──────────────────────────────────────────────────────────────
@@ -480,7 +479,8 @@
             '-',
             ['About SwimReader', about],
             '-',
-            signedIn() ? ['Log Out...', logout] : ['Log In...', () => showLogin(true)],
+            ['Account...', account],
+            ['Log Out...', logout],
         ],
     };
     function openPanelMenu(btn) {
@@ -571,50 +571,19 @@
         key() { return false; },
     };
 
-    // ── Login screen ───────────────────────────────────────────────────────
-    // Only on request (System > Log In..., or the guest label on the panel): a visitor lands
-    // straight on the desktop as guest (user, 12-21).
-    function showLogin(other) {
-        $('login').hidden = false;
-        $('lform').hidden = !other;
-        $('lusers').hidden = !!other;
-        $('lmsg').textContent = '';
-        if (other) setTimeout(() => $('luser').focus(), 0);
-    }
-    function enter() {
-        $('login').hidden = true;
-        paintWho();
-    }
-    $('lguest').onclick = enter;
-    $('lother').onclick = () => showLogin(true);
-    $('lcancel').onclick = enter;
-    $('login').addEventListener('keydown', e => { if (e.key === 'Escape') enter(); });
-    $('who').addEventListener('click', () => { if (!signedIn()) showLogin(true); });
-    $('lform').onsubmit = async e => {
-        e.preventDefault();
-        $('lgo').disabled = true;
-        $('lmsg').textContent = '';
-        try {
-            const r = await fetch('/api/session', {
-                method: 'POST', headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ user: $('luser').value, pass: $('lpass').value }),
-            });
-            if (r.ok) { $('lpass').value = ''; location.reload(); return; }
-            $('lmsg').textContent = 'Sorry, that didn\u2019t work. Please try again.';
-            $('lpass').value = ''; $('lpass').focus();
-        } catch { $('lmsg').textContent = 'The server did not answer.'; }
-        $('lgo').disabled = false;
-    };
+    // ── Account ────────────────────────────────────────────────────────────
+    // The site's own login (Services/AccessGate.cs) comes before this page, so there is always
+    // someone signed in here.
+    const account = () => openWeb('/account', { x: true, app: { name: 'Account' } });
     async function logout() {
         try { await fetch('/api/logout', { method: 'POST' }); } catch { /* ignore */ }
         location.reload();
     }
-    function paintWho() {
-        $('who').textContent = signedIn() ? 'operator' : 'guest';
-        $('who').title = signedIn() ? '' : 'Log in';
-        $('who').classList.toggle('link', !signedIn());
+    async function paintWho() {
+        $('who').onclick = account;
+        $('who').title = 'Account';
+        try { $('who').textContent = (await (await fetch('/api/me')).json()).user || ''; } catch { /* ignore */ }
     }
-    $('lhost').textContent = location.host;
 
     // ── Clocks ─────────────────────────────────────────────
     function tick() {
@@ -623,7 +592,6 @@
         const t = d.toLocaleDateString('en-US', { weekday: 'short', month: 'short', day: 'numeric' }) + ', ' +
             d.toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit' });
         $('clock').textContent = t + '   ' + z;
-        $('lclock').textContent = t;
     }
     tick(); setInterval(tick, 10000);
     loadBuild();

@@ -48,7 +48,7 @@ static class LaddService
         BypassKey = Environment.GetEnvironmentVariable("LADD_BYPASS_KEY");
         Console.WriteLine(string.IsNullOrEmpty(BypassKey)
             ? "[LADD] No LADD_BYPASS_KEY — no private view; operator-only pages are OPEN to everyone"
-            : "[LADD] LADD_BYPASS_KEY set — un-masked view and operator-only pages require /login");
+            : "[LADD] LADD_BYPASS_KEY set — un-masked view and operator-only pages require an admin account");
         _dir = Path.Combine(workingDir, "ladd");
         try { Directory.CreateDirectory(_dir); } catch { /* best effort */ }
         Load();
@@ -150,9 +150,13 @@ static class LaddService
     internal static bool Reveal(HttpContext http, string? key)
     {
         if (string.IsNullOrEmpty(key)) return false;
+        var account = AccessGate.AccountOf(http);
+        if (account is { IsAdmin: true }) return true;
         if (http.Request.Query.TryGetValue("laddKey", out var q) && q == key) return true;
         if (http.Request.Headers.TryGetValue("X-LADD-Key", out var h) && h == key) return true;
-        if (http.Request.Cookies.TryGetValue("laddKey", out var c) && c == key) return true;
+        // The cookie predates accounts. Ignored for a signed-in member: it may be left over from an
+        // operator who used the same browser.
+        if (account is null && http.Request.Cookies.TryGetValue("laddKey", out var c) && c == key) return true;
         return false;
     }
 
@@ -162,17 +166,15 @@ static class LaddService
     /// SYSTEM group: per-feed throughput and lag, disk use and retention, process CPU / memory /
     /// client counts.
     ///
-    /// <para>Deliberately the same gesture as the un-masked LADD view rather than a second
-    /// login. There is one notion of "the operator" in this codebase — the <c>/login</c> sign-in
-    /// that sets the <c>laddKey</c> cookie — and inventing a second one would mean two secrets to
-    /// keep and two ways to be half signed in.</para>
+    /// <para>Deliberately the same test as the un-masked LADD view. There is one notion of "the
+    /// operator" in this codebase, an account with the admin role.</para>
     ///
     /// <para><b>Two widenings, both load-bearing.</b></para>
     ///
     /// <para><b>1. No LADD_BYPASS_KEY ⇒ open.</b> Without that key <see cref="Reveal"/> can never
     /// return true, so gating on it alone would hide this material from everyone — including the
-    /// owner of a local or LAN deployment, with no way in. Same convention as
-    /// <c>SWIM_GATE_HOST</c>: unset means no gate. A deployment that wants it private sets the
+    /// owner of a local or LAN deployment, with no way in. Unset
+    /// means no gate. A deployment that wants it private sets the
     /// key, and <c>Init</c> logs which of the two states is in effect.</para>
     ///
     /// <para><b>2. Loopback ⇒ open, but only when the request is unproxied.</b> This process sits
@@ -189,6 +191,9 @@ static class LaddService
     internal static bool OperatorView(HttpContext http, string? key)
     {
         if (Reveal(http, key)) return true;
+        // Signed in: the role decides. The two widenings below are for requests with no account,
+        // which past the gate are only this machine's own (AccessGate.IsLocalService).
+        if (AccessGate.AccountOf(http) is { } account) return account.IsAdmin;
         if (string.IsNullOrEmpty(key)) return true;   // no private view configured at all
         return IsLocalUnproxied(http);
     }
@@ -198,7 +203,7 @@ static class LaddService
     /// hand with <c>curl</c>, and an empty 403 reads as a bug rather than as a gate.
     /// </summary>
     public static IResult OperatorOnly() => Results.Json(
-        new { error = "operator only", hint = "sign in at /login, or call from the host" },
+        new { error = "operator only", hint = "sign in as an admin, or call from the host" },
         statusCode: 403);
 
     // Loopback AND nothing saying a proxy forwarded it. Either half on its own is worthless
@@ -209,7 +214,7 @@ static class LaddService
         "CF-Connecting-IP", "CF-Ray", "CF-Visitor", "X-Real-IP", "Forwarded",
     };
 
-    private static bool IsLocalUnproxied(HttpContext http)
+    internal static bool IsLocalUnproxied(HttpContext http)
     {
         foreach (var h in ProxyHeaders)
             if (http.Request.Headers.ContainsKey(h)) return false;
@@ -225,22 +230,6 @@ static class LaddService
     /// <summary>Whether a (callsign, registration, Mode S) tuple should be masked for this reveal state.</summary>
     public static bool ShouldMask(string? callsign, string? registration, bool reveal, string? modeSCode = null)
         => !reveal && IsBlocked(callsign, registration, modeSCode);
-
-    /// <summary>Validate reveal-login credentials for the secret "show me the real data"
-    /// gesture. True only when the reveal feature is enabled (LADD_BYPASS_KEY set) AND the
-    /// supplied password equals that key, OR it matches the private-gate username+password
-    /// (SWIM_GATE_USER/PASS — the same login that fronts the site). The caller then stores
-    /// the bypass key in an HttpOnly cookie, so the key never touches client JavaScript.</summary>
-    public static bool ValidateReveal(string? user, string? pass)
-    {
-        var key = BypassKey;
-        if (string.IsNullOrEmpty(key)) return false;                 // feature disabled
-        if (!string.IsNullOrEmpty(pass) && pass == key) return true; // single-key form
-        var gu = Environment.GetEnvironmentVariable("SWIM_GATE_USER");
-        var gp = Environment.GetEnvironmentVariable("SWIM_GATE_PASS");
-        return !string.IsNullOrWhiteSpace(gu) && !string.IsNullOrWhiteSpace(gp)
-            && string.Equals(user, gu, StringComparison.OrdinalIgnoreCase) && pass == gp;
-    }
 
     // Identifiers are matched case-insensitively with dashes/spaces removed, so the
     // list's "N123-AB" matches a feed's "N123AB" (and vice-versa).
