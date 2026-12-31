@@ -35,7 +35,7 @@ if ($LASTEXITCODE -ne 0) { throw "SwimReader.Server publish failed" }
 
 # Never ship a developer's saved credentials or runtime state.
 foreach ($junk in 'swimreader.config.json','flight-cache','flight-history','tdls-history',
-                  'itws-history','replay','crc-export','holdbar-map','nasr-data','ladd') {
+                  'itws-history','replay','crc-export','holdbar-map','nasr-data','ladd','accounts') {
     $p = Join-Path $out $junk
     if (Test-Path $p) { Remove-Item $p -Recurse -Force }
 }

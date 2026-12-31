@@ -1,141 +1,366 @@
+using System.Net;
+using System.Net.Sockets;
 using System.Security.Cryptography;
-using System.Text;
-using Microsoft.AspNetCore.Http;
 
 namespace SwimServer;
 
 /// <summary>
-/// The host-scoped private gate (SWIM_GATE_HOST / USER / PASS), plus the two things HTTP Basic
-/// Auth alone could not give the app and the installed PWA:
-/// <list type="bullet">
-/// <item>A <b>session cookie</b>, set whenever a request proves the login (by Basic Auth or by the
-/// form). An Android WebView never shows a Basic Auth prompt, it just renders the 401, so the app
-/// signs in once through <c>/gate/login</c> and the cookie carries it after that.</item>
-/// <item>A short list of <b>public paths</b>: the web manifest, the service worker, the app icons
-/// and the login page itself. None carries any traffic data, and a browser fetches the manifest
-/// and the worker without credentials, so behind the gate they would 401 and the site could
-/// never be installed.</item>
-/// </list>
-/// The cookie value is an HMAC of the user name keyed by the password, so it holds no secret,
-/// cannot be forged without the password, and every issued cookie stops working when the
-/// password is changed.
+/// The login that fronts the whole site: every page, API, socket and file needs a signed-in
+/// account except the short public list in <see cref="IsPublic"/>. It runs in every mode and on
+/// every hostname. It used to match one hostname and to be skipped in the local edition, and a
+/// tunnel pointed at a local edition then published the site, its /setup form included.
+///
+/// <para>See docs/notes/accounts.md for the accounts themselves and how the first admin is made.</para>
 /// </summary>
 public sealed class AccessGate
 {
     public const string CookieName = "swgate";
     public const string LoginPath = "/gate/login";
-    /// <summary>Appended to the User-Agent by the Android shell (capacitor.config.json).</summary>
-    public const string AppUaMarker = "SwimReaderApp";
+    public const string SetupPath = "/gate/setup";
+    public const string AccountPath = "/account";
+    const string AccountItem = "swim.account", SessionItem = "swim.session";
 
-    readonly string _host, _user, _pass, _token;
+    readonly AccountStore _accounts;
+    readonly SessionStore _sessions;
+    readonly LoginThrottle _throttle = new();
+    // A password check is deliberately slow. Two at a time bounds what a flood of them can take
+    // from the feed threads, and with it the site-wide guessing rate.
+    readonly SemaphoreSlim _checking = new(2);
 
-    public AccessGate(string host, string user, string pass)
+    public AccessGate(AccountStore accounts, SessionStore sessions) { _accounts = accounts; _sessions = sessions; }
+
+    /// <summary>Opens the stores in <paramref name="dir"/> and, when there is no account yet, makes
+    /// the first admin from SWIM_ADMIN_USER / SWIM_ADMIN_PASS or the older SWIM_GATE_USER / _PASS.</summary>
+    public static AccessGate Open(string dir)
     {
-        _host = host; _user = user; _pass = pass;
-        _token = Token(user, pass);
+        var accounts = new AccountStore(Path.Combine(dir, "accounts.json"));
+        if (accounts.NeedsFirstAdmin)
+        {
+            foreach (var prefix in new[] { "SWIM_ADMIN", "SWIM_GATE" })
+            {
+                var u = Environment.GetEnvironmentVariable(prefix + "_USER");
+                var p = Environment.GetEnvironmentVariable(prefix + "_PASS");
+                if (string.IsNullOrWhiteSpace(u) || string.IsNullOrWhiteSpace(p)) continue;
+                var problem = accounts.CreateFirstAdmin(u, p, mustChange: AccountStore.PasswordProblem(p) is not null);
+                Console.WriteLine(problem is null
+                    ? $"[AUTH] Admin account '{u.Trim()}' created from {prefix}_USER / {prefix}_PASS"
+                    : $"[AUTH] {prefix}_USER / {prefix}_PASS not used: {problem}");
+                break;
+            }
+        }
+        Console.WriteLine(accounts.NeedsFirstAdmin
+            ? "[AUTH] No accounts yet: the site is locked. Open it at http://localhost on this machine to create the admin account."
+            : $"[AUTH] Sign-in required ({accounts.All().Count} account(s))");
+        return new AccessGate(accounts, new SessionStore(Path.Combine(dir, "sessions.json")));
     }
 
-    /// <summary>Null unless all three variables are set: unset means no gate.</summary>
-    public static AccessGate? FromEnvironment()
-    {
-        var h = Environment.GetEnvironmentVariable("SWIM_GATE_HOST");
-        var u = Environment.GetEnvironmentVariable("SWIM_GATE_USER");
-        var p = Environment.GetEnvironmentVariable("SWIM_GATE_PASS");
-        return string.IsNullOrWhiteSpace(h) || string.IsNullOrWhiteSpace(u) || string.IsNullOrWhiteSpace(p)
-            ? null : new AccessGate(h, u, p);
-    }
+    /// <summary>The signed-in account behind a request, or null.</summary>
+    public static Account? AccountOf(HttpContext ctx) => ctx.Items[AccountItem] as Account;
 
-    internal static string Token(string user, string pass)
-    {
-        using var h = new HMACSHA256(Encoding.UTF8.GetBytes(pass));
-        var mac = h.ComputeHash(Encoding.UTF8.GetBytes("swgate:" + user.ToLowerInvariant()));
-        return Convert.ToBase64String(mac).TrimEnd('=').Replace('+', '-').Replace('/', '_');
-    }
+    // ── Rules ────────────────────────────────────────────────────────────────
 
-    public bool Applies(HttpContext ctx) =>
-        string.Equals(ctx.Request.Host.Host, _host, StringComparison.OrdinalIgnoreCase);
-
-    /// <summary>Paths that answer without a login. Exact paths only, plus the icon folder.</summary>
+    /// <summary>
+    /// Paths that answer without a login. Exact paths only, plus the icon folder. A browser fetches
+    /// the manifest and the service worker without credentials, so gated they would 401 and the site
+    /// could never be installed. None carries any traffic data.
+    /// </summary>
     public static bool IsPublic(string? path)
     {
         if (string.IsNullOrEmpty(path)) return false;
-        return path.Equals(LoginPath, StringComparison.OrdinalIgnoreCase)
-            || path.Equals("/manifest.webmanifest", StringComparison.OrdinalIgnoreCase)
-            || path.Equals("/sw.js", StringComparison.OrdinalIgnoreCase)
-            || path.Equals("/offline.html", StringComparison.OrdinalIgnoreCase)
-            || path.Equals("/favicon.ico", StringComparison.OrdinalIgnoreCase)
+        return Is(path, LoginPath) || Is(path, SetupPath)
+            || Is(path, "/manifest.webmanifest") || Is(path, "/sw.js")
+            || Is(path, "/offline.html") || Is(path, "/favicon.ico")
             || (path.StartsWith("/icons/", StringComparison.OrdinalIgnoreCase) && !path.Contains(".."));
     }
 
-    public bool CheckCredentials(string? user, string? pass) =>
-        user is not null && pass is not null
-        && string.Equals(user, _user, StringComparison.OrdinalIgnoreCase)
-        && FixedEquals(pass, _pass);
+    /// <summary>The credential setup form can point the server at other feeds: admins only.</summary>
+    public static bool IsAdminOnly(PathString path) =>
+        path.StartsWithSegments("/setup") || path.StartsWithSegments("/api/setup");
 
-    public bool CheckBasic(string? header)
-    {
-        if (header is null || !header.StartsWith("Basic ", StringComparison.OrdinalIgnoreCase)) return false;
-        try
-        {
-            var decoded = Encoding.UTF8.GetString(Convert.FromBase64String(header[6..].Trim()));
-            var sep = decoded.IndexOf(':');
-            return sep >= 0 && CheckCredentials(decoded[..sep], decoded[(sep + 1)..]);
-        }
-        catch { return false; }   // malformed header: not authorized
-    }
+    // The STARS service reads the first; the rest are the documented curl health checks.
+    static readonly string[] LocalPaths =
+        { "/api/enrich/aircraft", "/api/feed", "/api/feed/stdds", "/api/stats", "/api/system", "/api/storage" };
 
-    public bool CheckCookie(string? value) => value is not null && FixedEquals(value, _token);
-
-    static bool FixedEquals(string a, string b) =>
-        CryptographicOperations.FixedTimeEquals(Encoding.UTF8.GetBytes(a), Encoding.UTF8.GetBytes(b));
-
-    public void IssueCookie(HttpContext ctx) =>
-        ctx.Response.Cookies.Append(CookieName, _token, new CookieOptions
-        {
-            HttpOnly = true,
-            Secure = ctx.Request.IsHttps || ctx.Request.Headers.ContainsKey("CF-Visitor"),
-            SameSite = SameSiteMode.Lax,
-            MaxAge = TimeSpan.FromDays(365),
-            Path = "/",
-        });
+    /// <summary>A process on this machine reading one of a few endpoints it cannot sign in for.</summary>
+    public static bool IsLocalService(HttpContext ctx) =>
+        HttpMethods.IsGet(ctx.Request.Method)
+        && LocalPaths.Any(p => Is(ctx.Request.Path.Value ?? "", p))
+        && IsDirectLocal(ctx);
 
     /// <summary>
-    /// A request with no login. The app and anything asking for a page get the login form,
-    /// because a WebView cannot show a Basic Auth prompt; everything else keeps the 401 and the
-    /// prompt a desktop browser expects.
+    /// Really this machine: loopback, no proxy header, and addressed as localhost. A tunnel also
+    /// dials from loopback, so the address alone would let in the whole internet; the host name
+    /// also stops a web page that points its own domain at 127.0.0.1.
     /// </summary>
-    public static bool WantsLoginPage(HttpRequest req) =>
-        req.Headers.UserAgent.ToString().Contains(AppUaMarker, StringComparison.Ordinal);
+    public static bool IsDirectLocal(HttpContext ctx) =>
+        LaddService.IsLocalUnproxied(ctx)
+        && (Is(ctx.Request.Host.Host, "localhost")
+            || (IPAddress.TryParse(ctx.Request.Host.Host.Trim('[', ']'), out var ip) && IPAddress.IsLoopback(ip)));
 
-    /// <summary>Only same-site relative paths may be a post-login destination.</summary>
+    /// <summary>Did another site send this form? Fetch metadata when the browser gives it, because
+    /// a tunnel may rewrite Host; otherwise Origin against Host.</summary>
+    public static bool IsCrossSite(HttpRequest req)
+    {
+        if (HttpMethods.IsGet(req.Method) || HttpMethods.IsHead(req.Method) || HttpMethods.IsOptions(req.Method)) return false;
+        var site = req.Headers["Sec-Fetch-Site"].ToString();
+        if (site.Length > 0) return site is not ("same-origin" or "none");
+        var origin = req.Headers.Origin.ToString();
+        if (origin.Length == 0) return false;   // not a browser form
+        return !Uri.TryCreate(origin, UriKind.Absolute, out var u) || !Is(u.Authority, req.Host.Value ?? "");
+    }
+
+    static bool WantsPage(HttpRequest req) =>
+        HttpMethods.IsGet(req.Method)
+        && (req.Headers["Sec-Fetch-Dest"].ToString() is "document" or "iframe"
+            || req.Headers.Accept.ToString().Contains("text/html", StringComparison.OrdinalIgnoreCase));
+
+    /// <summary>Only same-site relative paths may be a post-login destination. Browsers drop tabs
+    /// and newlines from a URL, so a control character could turn "/x" into "//x".</summary>
     public static string SafeReturn(string? r) =>
-        !string.IsNullOrEmpty(r) && r.StartsWith('/') && !r.StartsWith("//") && !r.StartsWith("/\\")
+        !string.IsNullOrEmpty(r) && r.StartsWith('/') && !r.StartsWith("//") && !r.Contains('\\') && !r.Any(char.IsControl)
             ? r : "/";
 
-    public static string LoginHtml(string ret, bool failed) =>
-        $$"""
-        <!doctype html><html lang="en"><head><meta charset="utf-8">
-        <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-        <meta name="theme-color" content="#0b0d10"><title>Sign in</title>
-        <link rel="manifest" href="/manifest.webmanifest">
-        <style>
-          html,body{margin:0;height:100%;background:#0b0d10;color:#cccc44;font:16px system-ui,sans-serif}
-          main{max-width:340px;margin:0 auto;padding:18vh 20px 20px}
-          h1{font-size:20px;letter-spacing:.08em;margin:0 0 18px}
-          label{display:block;font-size:13px;color:#999;margin:14px 0 4px}
-          input{width:100%;box-sizing:border-box;padding:12px;font-size:16px;background:#15181d;color:#eee;
-                border:1px solid #333;border-radius:6px}
-          button{margin-top:22px;width:100%;padding:13px;font-size:16px;background:#cccc44;color:#111;
-                 border:0;border-radius:6px;font-weight:600}
-          .err{color:#ff6b6b;font-size:14px;margin-top:12px}
-        </style></head><body><main>
-        <h1>SIGN IN</h1>
-        <form method="post" action="{{LoginPath}}">
-          <input type="hidden" name="r" value="{{System.Net.WebUtility.HtmlEncode(ret)}}">
-          <label for="u">User</label><input id="u" name="u" autocomplete="username" autocapitalize="none" required>
-          <label for="p">Password</label><input id="p" name="p" type="password" autocomplete="current-password" required>
-          <button type="submit">Sign in</button>
-          {{(failed ? "<div class=\"err\">Wrong user or password.</div>" : "")}}
-        </form></main></body></html>
-        """;
+    /// <summary>Who is guessing. Cloudflare's header counts only on a connection from this machine,
+    /// where the tunnel is; from anywhere else the caller could write it. IPv6 counts per /64.</summary>
+    internal static string ClientKey(HttpContext ctx)
+    {
+        var ip = ctx.Connection.RemoteIpAddress;
+        if (ip is not null && IPAddress.IsLoopback(ip)
+            && IPAddress.TryParse(ctx.Request.Headers["CF-Connecting-IP"].ToString(), out var real)) ip = real;
+        if (ip is null) return "?";
+        if (ip.IsIPv4MappedToIPv6) ip = ip.MapToIPv4();
+        return ip.AddressFamily == AddressFamily.InterNetworkV6
+            ? Convert.ToHexString(ip.GetAddressBytes(), 0, 8) : ip.ToString();
+    }
+
+    static bool Is(string a, string b) => string.Equals(a, b, StringComparison.OrdinalIgnoreCase);
+
+    // ── Pipeline ─────────────────────────────────────────────────────────────
+
+    /// <summary>Call before anything that serves content: only what is registered after it is gated.</summary>
+    public void Install(WebApplication app)
+    {
+        app.Use(Handle);
+        MapSignIn(app);
+        MapAccount(app);
+    }
+
+    async Task Handle(HttpContext ctx, Func<Task> next)
+    {
+        ctx.Response.Headers.XContentTypeOptions = "nosniff";
+        ctx.Response.Headers.XFrameOptions = "SAMEORIGIN";
+        ctx.Response.Headers["Referrer-Policy"] = "same-origin";
+
+        if (IsCrossSite(ctx.Request)) { await Refuse(ctx, 403, "cross-site request refused"); return; }
+        if (IsPublic(ctx.Request.Path.Value)) { await next(); return; }
+
+        // Cloudflare caches by file extension and would hand its copy to anyone, signed in or not.
+        ctx.Response.OnStarting(() =>
+        {
+            var cc = ctx.Response.Headers.CacheControl.ToString();
+            if (!cc.Contains("no-store") && !cc.Contains("private"))
+                ctx.Response.Headers.CacheControl =
+                    cc.Length == 0 ? "private" : cc.Contains("public") ? cc.Replace("public", "private") : "private, " + cc;
+            return Task.CompletedTask;
+        });
+
+        var session = _sessions.Find(ctx.Request.Cookies[CookieName]);
+        var account = session is null ? null : _accounts.Find(session.User);
+        if (session is null || account is null or { Disabled: true })
+        {
+            if (IsLocalService(ctx)) { await next(); return; }
+            if (WantsPage(ctx.Request))
+                ctx.Response.Redirect(LoginPath + "?r=" + Uri.EscapeDataString(ctx.Request.Path + ctx.Request.QueryString));
+            else
+                await Refuse(ctx, 401, "sign in at " + LoginPath);
+            return;
+        }
+
+        ctx.Items[AccountItem] = account;
+        ctx.Items[SessionItem] = session;
+        if (account.MustChange && !ctx.Request.Path.StartsWithSegments(AccountPath) && !Is(ctx.Request.Path.Value ?? "", "/api/logout"))
+        {
+            if (WantsPage(ctx.Request)) ctx.Response.Redirect(AccountPath);
+            else await Refuse(ctx, 403, "choose a new password at " + AccountPath);
+            return;
+        }
+        if (IsAdminOnly(ctx.Request.Path) && !account.IsAdmin) { await Refuse(ctx, 403, "admin only"); return; }
+
+        await _sessions.Run(session, ctx, next);
+    }
+
+    static Task Refuse(HttpContext ctx, int status, string why)
+    {
+        ctx.Response.StatusCode = status;
+        ctx.Response.Headers.CacheControl = "no-store";
+        return ctx.Response.WriteAsJsonAsync(new { error = why });
+    }
+
+    // ── Sign in, sign out, first admin ───────────────────────────────────────
+
+    void MapSignIn(WebApplication app)
+    {
+        app.MapGet(LoginPath, (HttpContext ctx) =>
+        {
+            if (_accounts.NeedsFirstAdmin)
+                return IsDirectLocal(ctx) ? Results.Redirect(SetupPath) : AccountPages.Locked(ctx);
+            return AccountPages.Login(ctx, SafeReturn(ctx.Request.Query["r"]));
+        });
+
+        app.MapPost(LoginPath, async (HttpContext ctx) =>
+        {
+            var form = await Form(ctx);
+            var ret = SafeReturn(form["r"]);
+            var (account, problem) = await Check(ctx, form["u"], form["p"]);
+            if (account is null) return AccountPages.Login(ctx, ret, problem);
+            SignIn(ctx, account);
+            return Results.Redirect(account.MustChange ? AccountPath : ret);
+        }).DisableAntiforgery();
+
+        // First run: whoever is at the machine names the admin. Never through a tunnel or the LAN.
+        app.MapGet(SetupPath, (HttpContext ctx) =>
+            _accounts.NeedsFirstAdmin && IsDirectLocal(ctx) ? AccountPages.Setup(ctx) : Results.Redirect(LoginPath));
+
+        app.MapPost(SetupPath, async (HttpContext ctx) =>
+        {
+            if (!_accounts.NeedsFirstAdmin || !IsDirectLocal(ctx)) return Results.Redirect(LoginPath);
+            var form = await Form(ctx);
+            string? name = form["u"], pass = form["p"];
+            var problem = pass != form["p2"] ? "The two passwords differ." : _accounts.CreateFirstAdmin(name, pass);
+            if (problem is not null) return AccountPages.Setup(ctx, problem);
+            var admin = _accounts.Find(name!.Trim())!;
+            Console.WriteLine($"[AUTH] Admin account '{admin.Name}' created");
+            SignIn(ctx, admin);
+            return Results.Redirect("/");
+        }).DisableAntiforgery();
+
+        // The old operator sign-in. Admins are the operator now, so these only lead to the login.
+        IResult Old(HttpContext ctx)
+        {
+            var ret = SafeReturn(ctx.Request.Query["r"]);
+            return AccountOf(ctx) is { IsAdmin: true } ? Results.Redirect(ret)
+                : Results.Redirect(LoginPath + "?r=" + Uri.EscapeDataString(ret));
+        }
+        app.MapGet("/login", Old);
+        app.MapGet("/api/login", Old);
+
+        app.MapGet("/api/me", (HttpContext ctx) =>
+            AccountOf(ctx) is { } a ? Results.Json(new { user = a.Name, role = a.Role }) : Results.NotFound());
+
+        app.MapPost("/api/logout", (HttpContext ctx) => { SignOut(ctx); return Results.Json(new { ok = true }); });
+    }
+
+    async Task<(Account?, string?)> Check(HttpContext ctx, string? name, string? pass)
+    {
+        const string busy = "Too many attempts. Try again in a few minutes.";
+        var who = ClientKey(ctx);
+        if (!_throttle.Allow(who)) return (null, busy);
+        if (!await _checking.WaitAsync(TimeSpan.FromSeconds(10), ctx.RequestAborted)) return (null, busy);
+        Account? a;
+        try { a = _accounts.Verify(name?.Trim(), pass); }
+        finally { _checking.Release(); }
+        if (a is null)
+        {
+            Console.WriteLine($"[AUTH] Failed sign-in from {who}");   // not the name: people type passwords there
+            return (null, "Wrong user name or password.");
+        }
+        _throttle.Reset(who);
+        return (a, null);
+    }
+
+    void SignIn(HttpContext ctx, Account a)
+    {
+        _accounts.RecordLogin(a.Name);
+        if (_sessions.Find(ctx.Request.Cookies[CookieName]) is { } old)
+            _sessions.Revoke(s => s.TokenHash == old.TokenHash, ctx);
+        ctx.Response.Cookies.Append(CookieName, _sessions.Create(a.Name), Cookie(ctx, httpOnly: true));
+        // Not a credential: it only tells the pages to draw the operator parts (frame.js, home.css).
+        if (a.IsAdmin) ctx.Response.Cookies.Append("sv", "1", Cookie(ctx, httpOnly: false));
+        else ctx.Response.Cookies.Delete("sv");
+        ctx.Response.Cookies.Delete("laddKey");   // the old operator cookie
+    }
+
+    void SignOut(HttpContext ctx)
+    {
+        if (ctx.Items[SessionItem] is Session s) _sessions.Revoke(x => x.TokenHash == s.TokenHash, ctx);
+        foreach (var c in new[] { CookieName, "sv", "laddKey" }) ctx.Response.Cookies.Delete(c);
+    }
+
+    static CookieOptions Cookie(HttpContext ctx, bool httpOnly) => new()
+    {
+        HttpOnly = httpOnly,
+        Secure = ctx.Request.IsHttps
+            || Is(ctx.Request.Headers["X-Forwarded-Proto"].ToString(), "https")
+            || ctx.Request.Headers["CF-Visitor"].ToString().Contains("https", StringComparison.OrdinalIgnoreCase),
+        SameSite = SameSiteMode.Lax,
+        MaxAge = SessionStore.Lifetime,
+        Path = "/",
+    };
+
+    /// <summary>These forms are a few short fields, and two of them are open to strangers.</summary>
+    static async Task<IFormCollection> Form(HttpContext ctx)
+    {
+        if (ctx.Features.Get<Microsoft.AspNetCore.Http.Features.IHttpMaxRequestBodySizeFeature>() is { IsReadOnly: false } f)
+            f.MaxRequestBodySize = 16 * 1024;
+        return ctx.Request.HasFormContentType ? await ctx.Request.ReadFormAsync() : FormCollection.Empty;
+    }
+
+    // ── /account ─────────────────────────────────────────────────────────────
+
+    void MapAccount(WebApplication app)
+    {
+        IResult Page(HttpContext ctx, string? problem = null, string? done = null) =>
+            AccountPages.Account(ctx, AccountOf(ctx)!, _accounts.All(), problem, done);
+
+        app.MapGet(AccountPath, (HttpContext ctx) => Page(ctx));
+
+        app.MapPost(AccountPath + "/logout", (HttpContext ctx) => { SignOut(ctx); return Results.Redirect(LoginPath); });
+
+        app.MapPost(AccountPath + "/logout-others", (HttpContext ctx) =>
+        {
+            _sessions.RevokeUser(AccountOf(ctx)!.Name, ctx, ((Session)ctx.Items[SessionItem]!).TokenHash);
+            return Page(ctx, done: "Every other device is signed out.");
+        });
+
+        app.MapPost(AccountPath + "/password", async (HttpContext ctx) =>
+        {
+            var form = await Form(ctx);
+            var me = AccountOf(ctx)!;
+            string? next = form["p"];
+            if (next != form["p2"]) return Page(ctx, "The two new passwords differ.");
+            if (next == form["old"]) return Page(ctx, "Choose a password you are not already using.");
+            if (AccountStore.PasswordProblem(next) is { } weak) return Page(ctx, weak);
+            var (ok, problem) = await Check(ctx, me.Name, form["old"]);
+            if (ok is null) return Page(ctx, problem == "Wrong user name or password." ? "The current password is wrong." : problem);
+            if (_accounts.SetPassword(me.Name, next!, mustChange: false) is { } bad) return Page(ctx, bad);
+            _sessions.RevokeUser(me.Name, ctx, ((Session)ctx.Items[SessionItem]!).TokenHash);
+            ctx.Items[AccountItem] = _accounts.Find(me.Name);
+            return Page(ctx, done: "Password changed. Every other device is signed out.");
+        }).DisableAntiforgery();
+
+        app.MapPost(AccountPath + "/users/{action}", async (HttpContext ctx, string action) =>
+        {
+            var me = AccountOf(ctx)!;
+            if (!me.IsAdmin || me.MustChange) return Results.Json(new { error = "admin only" }, statusCode: 403);
+            var form = await Form(ctx);
+            var name = form["name"].ToString().Trim();
+            if (action != "add" && Is(name, me.Name)) return Page(ctx, "Another admin has to change your own account.");
+            var temp = Convert.ToHexString(RandomNumberGenerator.GetBytes(8)).ToLowerInvariant();
+            var (problem, done) = action switch
+            {
+                "add" => (_accounts.Create(name, temp, form["role"].ToString(), mustChange: true), $"Added {name}. Temporary password: {temp}"),
+                "reset" => (_accounts.SetPassword(name, temp, mustChange: true), $"New temporary password for {name}: {temp}"),
+                "role" => (_accounts.SetRole(name, form["role"].ToString()), $"{name} is now {form["role"]}."),
+                "disable" => (_accounts.SetDisabled(name, true), $"{name} can no longer sign in."),
+                "enable" => (_accounts.SetDisabled(name, false), $"{name} can sign in again."),
+                "delete" => (_accounts.Delete(name), $"Deleted {name}."),
+                _ => ("Unknown action.", ""),
+            };
+            if (problem is not null) return Page(ctx, problem);
+            // Role included: an open socket keeps the view it was opened with.
+            if (action is not ("add" or "enable")) _sessions.RevokeUser(name, ctx);
+            Console.WriteLine($"[AUTH] {me.Name}: {action} {name}");
+            return Page(ctx, done: done);
+        }).DisableAntiforgery();
+    }
 }
