@@ -60,6 +60,7 @@ drawn before sign-in cannot load anything else.
 
 - The STARS service run on its own (`swimreader-stdds` on the Pi) still listens on `0.0.0.0:5000`
   with no login. The copy the local edition starts is bound to 127.0.0.1,
+  on a free port if another program holds 5000,
   and `StarsProcess` restarts it if it exits and shows the reason in the Server Monitor.
 - Desktop DGScope clients and scripts that used the site through its public address cannot sign in:
   Basic Auth is no longer accepted.

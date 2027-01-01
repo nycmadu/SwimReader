@@ -54,12 +54,12 @@ static class DgScopeRoutes
             // WebSocket transport: bridge the client socket to an upstream socket on port 5000.
             if (c.WebSockets.IsWebSocketRequest)
             {
-                await ProxyWebSocket(c, $"ws://127.0.0.1:5000/dstars/{rest}{query}");
+                await ProxyWebSocket(c, $"ws://{StarsProcess.Address}/dstars/{rest}{query}");
                 return;
             }
 
             // HTTP streaming transport (newline-delimited JSON / chunked).
-            var targetUrl = $"http://127.0.0.1:5000/dstars/{rest}{query}";
+            var targetUrl = $"http://{StarsProcess.Address}/dstars/{rest}{query}";
 
             using var httpClient = new HttpClient();
             // Preserve the request method + body so client→server commands (POST

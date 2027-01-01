@@ -309,9 +309,14 @@ public sealed class AccessGatePipelineTests : IAsyncLifetime
 public class StarsProcessTests
 {
     [Fact]
-    public void ABusyPortIsExplained()
+    public void ABusyPortIsSteppedAround()
     {
-        Assert.Contains("Port 5000 is in use", StarsProcess.Explain("System.IO.IOException: Failed to bind to address http://127.0.0.1:5000: address already in use."));
-        Assert.Null(StarsProcess.Explain(null));
+        var other = new System.Net.Sockets.TcpListener(IPAddress.Loopback, 0);
+        other.Start();
+        var taken = ((IPEndPoint)other.LocalEndpoint).Port;
+        Assert.NotEqual(taken, StarsProcess.PickPort(taken));
+        other.Stop();
+        Assert.Equal(taken, StarsProcess.PickPort(taken));
+        Assert.NotEqual(taken, StarsProcess.PickPort(taken, usualFailed: true));
     }
 }

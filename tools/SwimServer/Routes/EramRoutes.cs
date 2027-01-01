@@ -478,7 +478,7 @@ static class EramRoutes
             try
             {
                 using var http = new HttpClient { Timeout = TimeSpan.FromSeconds(2) };
-                var body = await http.GetStringAsync("http://127.0.0.1:5000/feed");
+                var body = await http.GetStringAsync($"http://{StarsProcess.Address}/feed");
                 _stddsFeedCache = body;
                 _stddsFeedAt = DateTime.UtcNow;
                 return Results.Content(body, "application/json");
