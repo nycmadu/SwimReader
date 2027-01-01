@@ -85,7 +85,7 @@
         }
         if (stdds) {
             const up = stdds.reachable !== false;
-            rows.push('<tr><td><b>SwimReader.Server</b> <span class="dim">(swimreader-stdds, :5000)</span></td>'
+            rows.push('<tr><td><b>SwimReader.Server</b> <span class="dim">(swimreader-stdds)</span></td>'
                 + '<td>' + (up ? (stdds.connected ? '<span class="st ok">Running</span>' : '<span class="st warn">Not connected</span>')
                     : '<span class="st bad" title="' + esc(stdds.error) + '">Unreachable</span>') + '</td>'
                 + '<td class="n dim">\u2014</td><td class="n dim">\u2014</td><td class="n dim">\u2014</td><td class="n dim">\u2014</td><td class="n dim">\u2014</td>'
@@ -139,7 +139,7 @@
         } else {
             $('stddsSub').textContent = stdds && stdds.reachable === false ? 'unreachable' : '';
             $('stddsTable').tBodies[0].innerHTML = '<tr><td colspan="6" class="dim">'
-                + (stdds && stdds.reachable === false ? 'The service on port 5000 did not answer. ' + esc(stdds.error || '') : 'Loading\u2026') + '</td></tr>';
+                + (stdds && stdds.reachable === false ? 'The service did not answer. ' + esc(stdds.error || '') : 'Loading\u2026') + '</td></tr>';
         }
 
         const loss = feeds.filter(f => f.state === 'loss'), watch = feeds.filter(f => ['lagging', 'saturated', 'silent'].includes(f.state));
